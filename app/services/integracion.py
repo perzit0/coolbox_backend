@@ -325,19 +325,22 @@ def obtener_socio(socio_id):
 
 
 def validar_url(url):
-    """La URL debe ser http(s) y, en producción, no apuntar a la red interna del servidor."""
+    """La URL debe ser http(s) y no apuntar a direcciones internas del servidor. Las de
+    metadatos de la nube (169.254.x.x) y las reservadas se bloquean siempre; la red local solo
+    se permite en desarrollo (INTEGRACION_PERMITIR_LOCAL)."""
     partes = urlparse(url or "")
     if partes.scheme not in ("http", "https") or not partes.hostname:
         raise ApiError("url_invalida", "Ingrese la URL completa de su API de clientes (https://...).", 400)
-    if _cfg("INTEGRACION_PERMITIR_LOCAL"):
-        return
     try:
         direcciones = {info[4][0] for info in socket.getaddrinfo(partes.hostname, partes.port or 443)}
     except socket.gaierror:
         raise ApiError("url_invalida", "No se encontró el servidor de esa URL.", 400) from None
+    permitir_local = bool(_cfg("INTEGRACION_PERMITIR_LOCAL"))
     for direccion in direcciones:
         ip = ipaddress.ip_address(direccion.split("%")[0])
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+        siempre = ip.is_link_local or ip.is_multicast or ip.is_unspecified or (ip.is_reserved and not ip.is_loopback)
+        local = ip.is_private or ip.is_loopback
+        if siempre or (local and not permitir_local):
             raise ApiError("url_no_permitida", "La URL apunta a una dirección interna y no está permitida.", 400)
 
 
@@ -449,7 +452,9 @@ def _get_con_reintentos(url, cabeceras, lote_id, nombre):
             break
         hechos = intento
         try:
-            resp = requests.get(url, headers=cabeceras, timeout=min(float(_cfg("INTEGRACION_TIMEOUT", 55)), restante))
+            resp = requests.get(
+                url, headers=cabeceras, timeout=min(float(_cfg("INTEGRACION_TIMEOUT", 55)), restante), allow_redirects=False
+            )
             ms = int((time.monotonic() - inicio) * 1000)
             if resp.status_code == 200:
                 if len(resp.content) > int(_cfg("INTEGRACION_MAX_MB", 5)) * 1024 * 1024:
@@ -511,7 +516,7 @@ def probar_socio(socio):
     url = _url_socio(socio)
     inicio = time.monotonic()
     try:
-        resp = requests.get(url, headers=_cabeceras(socio), timeout=_cfg("INTEGRACION_TIMEOUT", 55))
+        resp = requests.get(url, headers=_cabeceras(socio), timeout=_cfg("INTEGRACION_TIMEOUT", 55), allow_redirects=False)
     except requests.RequestException as exc:
         ms = int((time.monotonic() - inicio) * 1000)
         mensaje = f"Prueba de conexión: sin respuesta ({type(exc).__name__})"

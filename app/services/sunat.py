@@ -427,9 +427,9 @@ def _mensaje_amigable(exc):
     if isinstance(exc, requests.Timeout):
         return "La API de facturación tardó demasiado en responder. Pulsa Reintentar."
     if isinstance(exc, requests.ConnectionError):
-        return "No se pudo conectar con la API de facturación (¿túnel o servidor apagado?). Pulsa Reintentar."
+        return "No se pudo conectar con la API de facturación. Pulsa Reintentar en unos segundos."
     if isinstance(exc, requests.HTTPError) and exc.response is not None:
-        return f"La API de facturación respondió con error HTTP {exc.response.status_code}."
+        return f"La API de facturación respondió con error HTTP {exc.response.status_code}. Pulsa Reintentar."
     return "No se pudo emitir el comprobante. Pulsa Reintentar."
 
 

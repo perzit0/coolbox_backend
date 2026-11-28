@@ -104,7 +104,10 @@ def _cabeceras_nube(extra=None):
 
 
 def _url_nube(sufijo):
-    return _cfg("SUPABASE_URL").rstrip("/") + "/storage/v1" + sufijo
+    # SUPABASE_URL debe ser https://<proyecto>.supabase.co; si se pegó con /rest/v1 (la URL de
+    # la API de datos) o /storage/v1, se recorta para no mandar Storage a PostgREST.
+    base = re.sub(r"/(rest|storage)/v1/?$", "", _cfg("SUPABASE_URL").strip().rstrip("/"))
+    return base + "/storage/v1" + sufijo
 
 
 def _asegurar_bucket():
@@ -221,15 +224,20 @@ def _huella_registrada(ruta):
 
 
 def obtener(ruta):
-    """Archivo local listo para entregar. Si no está en la carpeta (disco nuevo de Render),
-    se baja de la nube, se comprueba su huella SHA-256 y se guarda otra vez en la carpeta."""
+    """Archivo local listo para entregar, con su huella SHA-256 comprobada. Si no está en la
+    carpeta (disco nuevo de Render) o fue alterado, se baja de la nube, se comprueba su huella
+    y se guarda otra vez en la carpeta."""
+    if not ruta:
+        return None
     archivo = resolver(ruta)
-    if archivo or not ruta:
-        return archivo
+    esperada = _huella_registrada(ruta)
+    if archivo:
+        if not esperada or huella(archivo.read_bytes()) == esperada:
+            return archivo
+        log.error("Carpeta: la huella de %s no coincide con el índice; se repone desde la nube.", ruta)
     contenido = bajar(ruta)
     if contenido is None:
         return None
-    esperada = _huella_registrada(ruta)
     if esperada and esperada != huella(contenido):
         log.error("Nube: la huella de %s no coincide con el índice; no se entrega.", ruta)
         return None

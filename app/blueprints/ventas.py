@@ -157,6 +157,12 @@ def consultar_documento(numero):
     require_permiso("ventas.crear")
     if procedimientos.disponibles():
         encontrado = procedimientos.columna("sp_cliente_buscar", "cliente", None, numero)
+        incompleto = bool(encontrado) and not encontrado[0].get("razon_social") and not encontrado[0].get("apellidos")
+        if incompleto and current_app.config.get("CONSULTA_TOKEN"):
+            try:
+                return jsonify(consulta_documento.consultar(numero))
+            except ApiError:
+                pass
         if encontrado:
             c = encontrado[0]
             datos = {
