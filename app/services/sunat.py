@@ -139,20 +139,16 @@ def _detalle(producto, producto_id, cantidad, precio_con_igv):
     }
 
 
-MONTO_BOLETA_SIN_DOCUMENTO = Decimal("700")  # SUNAT: boletas hasta S/ 700 pueden no identificar al cliente
 
 
 def _cliente(venta):
+    """Política de COOLBOX: todo comprobante identifica al cliente con su DNI, CE o RUC."""
     doc = (venta.cliente_documento or "").strip()
     if doc:
         return {"tipo_documento": _tipo_doc_cliente(doc), "numero_documento": doc, "razon_social": venta.cliente_nombre}
-    # Ventas antiguas registradas como "Público general" (antes de pedir el documento)
-    if venta.tipo_comprobante != "factura" and Decimal(str(venta.total)) <= MONTO_BOLETA_SIN_DOCUMENTO:
-        return {"tipo_documento": "0", "numero_documento": "00000000", "razon_social": "CLIENTES VARIOS"}
     raise ApiError(
         "documento_requerido",
-        "Esta venta no tiene DNI ni RUC del cliente y supera S/ 700: la SUNAT exige identificarlo, "
-        "así que no se puede emitir su comprobante. Queda como comprobante interno.",
+        "Esta venta no tiene DNI ni RUC del cliente: no se puede emitir el comprobante.",
         400,
     )
 
@@ -467,17 +463,14 @@ def _emitir(doc, documento, armar_cuerpo):
 
 
 MENSAJE_NO_APLICA = (
-    "Venta sin DNI ni RUC por más de S/ 700 (registrada antes de pedir el documento): "
-    "la SUNAT exige identificar al cliente, así que queda solo como comprobante interno."
+    "Venta sin DNI ni RUC (registrada antes de pedir el documento): todo comprobante debe "
+    "identificar al cliente, así que queda solo como comprobante interno."
 )
 
 
 def no_emitible(venta):
-    """Ventas antiguas sin documento que la SUNAT no acepta (factura o boleta > S/ 700)."""
-    sin_documento = not (venta.cliente_documento or "").strip()
-    return sin_documento and (
-        venta.tipo_comprobante == "factura" or Decimal(str(venta.total)) > MONTO_BOLETA_SIN_DOCUMENTO
-    )
+    """Ventas antiguas sin documento: no se emiten a la SUNAT."""
+    return not (venta.cliente_documento or "").strip()
 
 
 def emitir(venta):
