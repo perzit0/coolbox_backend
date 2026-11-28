@@ -46,7 +46,7 @@ from ..models import (
     VentaDetalle,
     ahora,
 )
-from ..services import correo
+from ..services import consulta_documento, correo
 from ..services import promociones as promo_svc
 from ..services.inventario import mover_stock
 from ..services import sunat as sunat_svc
@@ -227,6 +227,31 @@ def _limite():
     return current_app.config["LIMITE_LOGIN"]
 
 
+def _documento_libre(tipo, nro, cliente_id=None):
+    """Un documento pertenece a una sola cuenta de la tienda."""
+    q = Cliente.query.filter(
+        Cliente.tipo_documento == tipo,
+        Cliente.nro_documento == nro,
+        (Cliente.password_hash.isnot(None)) | (Cliente.google_sub.isnot(None)),
+    )
+    if cliente_id:
+        q = q.filter(Cliente.id != cliente_id)
+    if q.first():
+        raise ApiError("documento_registrado", "Ese documento ya está asociado a otra cuenta. Inicia sesión con ella.", 409)
+
+
+def _nombres_oficiales(dni):
+    """Nombres y apellidos de RENIEC si el servidor ya consultó ese DNI."""
+    info = consulta_documento.recordado(dni)
+    if not info or info.get("tipo") != "DNI" or not info.get("nombres"):
+        return None
+    apellidos = " ".join(x for x in (info.get("apellido_paterno"), info.get("apellido_materno")) if x)
+    return info["nombres"][:120], (apellidos or None) and apellidos[:160]
+
+
+_consultas_tienda = {"dia": None, "total": 0}
+
+
 def _validar_perfil(data):
     nombres = (data.get("nombres") or "").strip()
     apellidos = (data.get("apellidos") or "").strip()
@@ -322,6 +347,7 @@ def config():
     return jsonify(
         google_client_id=current_app.config.get("GOOGLE_CLIENT_ID") or None,
         codigo_por_correo=correo.disponible(),
+        consulta_dni=bool(current_app.config.get("CONSULTA_TOKEN")),
         pagoefectivo_horas=current_app.config.get("PAGOEFECTIVO_HORAS", 24),
     )
 
@@ -539,12 +565,41 @@ def registro():
     cliente.set_password(raw)
     cliente.acepta_terminos = True
     cliente.acepta_promociones = bool(data.get("acepta_promociones"))
-    if data.get("nombres"):
-        cliente.nombres = data["nombres"].strip()[:120]
-    if data.get("apellidos"):
-        cliente.apellidos = data["apellidos"].strip()[:160]
+    dni = re.sub(r"\D", "", str(data.get("nro_documento") or ""))
+    if dni:
+        if len(dni) != 8:
+            raise ApiError("documento_invalido", "El DNI debe tener 8 dígitos.", 400)
+        _documento_libre("DNI", dni, cliente.id)
+        cliente.tipo_documento, cliente.nro_documento = "DNI", dni
+    oficiales = _nombres_oficiales(dni) if dni else None
+    if oficiales:
+        cliente.nombres, cliente.apellidos = oficiales
+    else:
+        if data.get("nombres"):
+            cliente.nombres = data["nombres"].strip()[:120]
+        if data.get("apellidos"):
+            cliente.apellidos = data["apellidos"].strip()[:160]
     db.session.commit()
     return _token(cliente)
+
+
+@bp.post("/clientes/consulta-dni")
+@limiter.limit(lambda: current_app.config["LIMITE_CONSULTA_TIENDA"])
+def consulta_dni():
+    """Nombres y apellidos del DNI para completar el registro (solo DNI, solo esos dos campos)."""
+    dni = re.sub(r"\D", "", str((request.get_json(silent=True) or {}).get("dni") or ""))
+    if len(dni) != 8:
+        raise ApiError("documento_invalido", "El DNI debe tener 8 dígitos.", 400)
+    hoy = ahora().date()
+    if _consultas_tienda["dia"] != hoy:
+        _consultas_tienda.update(dia=hoy, total=0)
+    if not consulta_documento.recordado(dni):
+        if _consultas_tienda["total"] >= current_app.config.get("CONSULTA_TIENDA_MAX_DIA", 200):
+            raise ApiError("consulta_no_disponible", "Escribe tus nombres y apellidos.", 503)
+        _consultas_tienda["total"] += 1
+    consulta_documento.consultar(dni)
+    nombres, apellidos = _nombres_oficiales(dni) or (None, None)
+    return jsonify(nombres=nombres, apellidos=apellidos)
 
 
 @bp.post("/clientes/login")
@@ -668,6 +723,7 @@ def actualizar_me():
     cliente = _cliente_actual()
     data = request.get_json(silent=True) or {}
     perfil = _validar_perfil(data)
+    _documento_libre(perfil["tipo_documento"], perfil["nro_documento"], cliente.id)
     for k, v in perfil.items():
         setattr(cliente, k, v)
     if "acepta_promociones" in data:

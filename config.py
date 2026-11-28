@@ -90,6 +90,9 @@ class Config:
     # Límite de intentos por IP en ingreso, PIN y códigos (formato de Flask-Limiter)
     LIMITE_LOGIN = _texto("LIMITE_LOGIN", "10 per minute")
     LIMITE_CONSULTAS = _texto("LIMITE_CONSULTAS", "30 per minute")
+    # Consulta de DNI en el registro de la tienda online (página pública): por IP y tope diario.
+    LIMITE_CONSULTA_TIENDA = _texto("LIMITE_CONSULTA_TIENDA", "5 per hour;15 per day")
+    CONSULTA_TIENDA_MAX_DIA = _entero("CONSULTA_TIENDA_MAX_DIA", 200)
     RATELIMIT_STORAGE_URI = _texto("RATELIMIT_STORAGE_URI", "memory://")
     RATELIMIT_HEADERS_ENABLED = True
     # Cuentas del personal

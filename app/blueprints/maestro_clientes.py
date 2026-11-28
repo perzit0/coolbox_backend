@@ -12,12 +12,13 @@ Todas las lecturas y escrituras pasan por procedimientos almacenados.
 
 from math import ceil
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, current_app, jsonify, request
 from flask_jwt_extended import jwt_required
 
 from ..errors import ApiError
-from ..extensions import db
+from ..extensions import db, limiter
 from ..models_integracion import ORIGENES
+from ..services import consulta_documento
 from ..services import procedimientos as sp
 from .auth import require_permiso
 
@@ -78,6 +79,17 @@ def resumen():
     require_permiso(PERMISO)
     sp.exigir()
     return jsonify(resumen=sp.filas("sp_clientes_resumen"))
+
+
+@bp.get("/maestro-clientes/consulta/<numero>")
+@jwt_required()
+@limiter.limit(lambda: current_app.config["LIMITE_CONSULTAS"])
+def consultar_documento(numero):
+    """Datos de RENIEC (DNI) o SUNAT (RUC) para completar el registro manual."""
+    require_permiso(PERMISO)
+    datos = consulta_documento.consultar(numero)
+    existente = sp.columna("sp_cliente_buscar", "cliente", datos["tipo"], datos["documento"])
+    return jsonify({**datos, "existe": bool(existente), "cliente_id": existente[0]["id"] if existente else None})
 
 
 @bp.get("/maestro-clientes/<int:cliente_id>")
