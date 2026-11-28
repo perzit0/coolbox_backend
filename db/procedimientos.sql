@@ -417,14 +417,17 @@ BEGIN
     GET DIAGNOSTICS v_tienda = ROW_COUNT;
 
     INSERT INTO maestro_cliente (
-        tipo_documento, nro_documento, nombres, razon_social,
+        tipo_documento, nro_documento, nombres, apellidos, razon_social, direccion,
         origen, origen_detalle, activo, fecha_registro, fecha_actualizacion
     )
     SELECT DISTINCT ON (sp_limpiar_documento(v.cliente_documento))
            sp_tipo_por_longitud(sp_limpiar_documento(v.cliente_documento)),
            sp_limpiar_documento(v.cliente_documento),
-           CASE WHEN length(sp_limpiar_documento(v.cliente_documento)) <> 11 THEN sp_texto(v.cliente_nombre, 120) END,
+           CASE WHEN length(sp_limpiar_documento(v.cliente_documento)) <> 11
+                THEN sp_texto(coalesce(v.cliente_nombres, v.cliente_nombre), 120) END,
+           CASE WHEN length(sp_limpiar_documento(v.cliente_documento)) <> 11 THEN sp_texto(v.cliente_apellidos, 160) END,
            CASE WHEN length(sp_limpiar_documento(v.cliente_documento)) = 11 THEN sp_texto(v.cliente_nombre, 200) END,
+           sp_texto(v.cliente_direccion, 240),
            'caja', 'Venta en caja ' || v.codigo, true, v.fecha, now()
     FROM venta v
     WHERE v.estado = 'completada'
@@ -1100,22 +1103,28 @@ CREATE TRIGGER trg_cliente_tienda_maestro
 AFTER INSERT OR UPDATE OF tipo_documento, nro_documento, nombres, apellidos, celular, email ON cliente
 FOR EACH ROW EXECUTE FUNCTION tg_cliente_tienda_maestro();
 
--- Cada comprador de la caja (DNI, CE o RUC con nombre de RENIEC/SUNAT) pasa al maestro.
--- Solo completa datos vacíos: no reemplaza nombres y apellidos ya separados.
+-- Cada comprador de la caja pasa al maestro. Si la venta trae datos verificados por el
+-- servidor en RENIEC/SUNAT (nombres y apellidos separados, dirección fiscal), esos datos son
+-- oficiales y corrigen el maestro; si el nombre se escribió a mano, solo completa lo vacío.
 CREATE FUNCTION tg_venta_maestro()
 RETURNS trigger
 LANGUAGE plpgsql
 AS $$
 DECLARE
     v_nro text := sp_limpiar_documento(NEW.cliente_documento);
+    v_ruc boolean;
+    v_oficial boolean := NEW.cliente_verificado IN ('RENIEC', 'SUNAT');
 BEGIN
     IF v_nro IS NOT NULL AND sp_texto(NEW.cliente_nombre, 200) IS NOT NULL THEN
+        v_ruc := length(v_nro) = 11;
         BEGIN
             PERFORM sp_cliente_registrar(
                 sp_tipo_por_longitud(v_nro), v_nro,
-                CASE WHEN length(v_nro) <> 11 THEN NEW.cliente_nombre END, NULL,
-                CASE WHEN length(v_nro) = 11 THEN NEW.cliente_nombre END,
-                NULL, NULL, NULL, 'caja', 'Venta en caja', false
+                CASE WHEN NOT v_ruc THEN coalesce(NEW.cliente_nombres, NEW.cliente_nombre) END,
+                CASE WHEN NOT v_ruc THEN NEW.cliente_apellidos END,
+                CASE WHEN v_ruc THEN NEW.cliente_nombre END,
+                NULL, NULL, NEW.cliente_direccion,
+                'caja', 'Venta en caja', v_oficial
             );
         EXCEPTION WHEN OTHERS THEN
             RAISE WARNING 'Maestro de clientes: no se registró el comprador de la venta %: %', NEW.id, SQLERRM;
@@ -1126,7 +1135,7 @@ END
 $$;
 
 CREATE TRIGGER trg_venta_maestro
-AFTER INSERT OR UPDATE OF cliente_documento, cliente_nombre ON venta
+AFTER INSERT OR UPDATE OF cliente_documento, cliente_nombre, cliente_nombres, cliente_apellidos, cliente_direccion ON venta
 FOR EACH ROW EXECUTE FUNCTION tg_venta_maestro();
 
 

@@ -145,7 +145,12 @@ def _cliente(venta):
     """Política de COOLBOX: todo comprobante identifica al cliente con su DNI, CE o RUC."""
     doc = (venta.cliente_documento or "").strip()
     if doc:
-        return {"tipo_documento": _tipo_doc_cliente(doc), "numero_documento": doc, "razon_social": venta.cliente_nombre}
+        cliente = {"tipo_documento": _tipo_doc_cliente(doc), "numero_documento": doc, "razon_social": venta.cliente_nombre}
+        if getattr(venta, "cliente_direccion", None):  # dirección fiscal verificada en la SUNAT
+            cliente["direccion"] = venta.cliente_direccion[:240]
+        if getattr(venta, "cliente_ubigeo", None):
+            cliente["ubigeo"] = venta.cliente_ubigeo
+        return cliente
     raise ApiError(
         "documento_requerido",
         "Esta venta no tiene DNI ni RUC del cliente: no se puede emitir el comprobante.",

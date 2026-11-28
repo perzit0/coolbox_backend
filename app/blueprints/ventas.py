@@ -159,13 +159,36 @@ def consultar_documento(numero):
         encontrado = procedimientos.columna("sp_cliente_buscar", "cliente", None, numero)
         if encontrado:
             c = encontrado[0]
-            return jsonify(
-                documento=c["nro_documento"],
-                tipo=c["tipo_documento"],
-                nombre=c["nombre_completo"],
-                fuente="CLIENTES",
-            )
+            datos = {
+                "documento": c["nro_documento"],
+                "tipo": c["tipo_documento"],
+                "nombre": c["nombre_completo"],
+                "fuente": "CLIENTES",
+                "nombres": c.get("nombres") if not c.get("razon_social") else None,
+                "apellidos": c.get("apellidos") if not c.get("razon_social") else None,
+                "direccion": c.get("direccion"),
+            }
+            consulta_documento.recordar(numero, datos)
+            return jsonify(datos)
     return jsonify(consulta_documento.consultar(numero))
+
+
+def _datos_verificados(documento, nombre):
+    """Nombres/apellidos (DNI) o dirección (RUC) que el servidor consultó para ese documento.
+    Solo se usan si el cajero no cambió el nombre que trajo la consulta."""
+    info = consulta_documento.recordado(documento)
+    if not info or " ".join((info.get("nombre") or "").split()).upper() != " ".join(nombre.split()).upper():
+        return {}
+    apellidos = info.get("apellidos") or " ".join(
+        x for x in (info.get("apellido_paterno"), info.get("apellido_materno")) if x
+    )
+    return {
+        "cliente_nombres": (info.get("nombres") or None) and info["nombres"][:120],
+        "cliente_apellidos": (apellidos or None) and apellidos[:160],
+        "cliente_direccion": (info.get("direccion") or None) and info["direccion"][:240],
+        "cliente_ubigeo": info.get("ubigeo") if str(info.get("ubigeo") or "").isdigit() and len(str(info.get("ubigeo"))) == 6 else None,
+        "cliente_verificado": info.get("fuente") if info.get("fuente") in ("RENIEC", "SUNAT", "CLIENTES") else None,
+    }
 
 
 @bp.post("/ventas/cotizar")
@@ -406,6 +429,7 @@ def crear_venta():
         rol_id=rol.id,
         cliente_nombre=cliente_nombre,
         cliente_documento=cliente_documento,
+        **_datos_verificados(cliente_documento, cliente_nombre),
         metodo_pago=pagos[0]["metodo"] if len(pagos) == 1 else "mixto",
         descuento=descuento,
         subtotal=base,

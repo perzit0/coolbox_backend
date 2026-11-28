@@ -58,6 +58,17 @@ def _a_cache(numero, datos):
         _cache[numero] = (time.monotonic() + _CACHE_SEGUNDOS, dict(datos))
 
 
+def recordar(numero, datos):
+    """Guarda lo que el servidor vio para ese documento (RENIEC/SUNAT o maestro de clientes)."""
+    _a_cache(re.sub(r"\D", "", str(numero or "")), datos)
+
+
+def recordado(numero):
+    """Datos que el propio servidor consultó para ese documento, o None. La venta solo confía
+    en esto (nunca en nombres o direcciones enviados por el navegador)."""
+    return _de_cache(re.sub(r"\D", "", str(numero or "")))
+
+
 def _detalle_empresa(d):
     """Dirección fiscal y situación del RUC (la SUNAT puede rechazar facturas a RUC no activos)."""
     partes = [d.get("direccion") or d.get("dirección")]

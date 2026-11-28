@@ -108,13 +108,18 @@ def _ids_cdr(contenido):
     import io
     import zipfile
 
-    with zipfile.ZipFile(io.BytesIO(contenido)) as zf:
-        nombres = " ".join(zf.namelist())
-        texto = " ".join(
-            zf.read(i).decode("utf-8", "ignore")
-            for i in zf.infolist()
-            if i.filename.lower().endswith(".xml") and i.file_size <= archivos.MAX_XML_CDR
-        )
+    try:
+        with zipfile.ZipFile(io.BytesIO(contenido)) as zf:
+            if len(zf.infolist()) > 10:  # una CDR trae 1 o 2 archivos: más es sospechoso
+                return set()
+            nombres = " ".join(zf.namelist())
+            texto = " ".join(
+                zf.read(i).decode("utf-8", "ignore")
+                for i in zf.infolist()
+                if i.filename.lower().endswith(".xml") and i.file_size <= archivos.MAX_XML_CDR
+            )
+    except (zipfile.BadZipFile, KeyError, OSError, RuntimeError):
+        return set()
     return {f"{s}-{n.lstrip('0')}" for s, n in re.findall(r"([A-Z0-9]{4})-0*(\d+)", nombres + " " + texto)}
 
 

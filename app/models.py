@@ -378,6 +378,13 @@ class Venta(db.Model):
     cliente_nombre = db.Column(db.String(180))
     # DNI/CE/RUC del cliente: obligatorio en toda boleta o factura.
     cliente_documento = db.Column(db.String(15))
+    # Datos verificados por el servidor en RENIEC/SUNAT (o tomados del maestro de clientes):
+    # nombres y apellidos por separado (DNI), dirección fiscal y ubigeo (RUC).
+    cliente_nombres = db.Column(db.String(120))
+    cliente_apellidos = db.Column(db.String(160))
+    cliente_direccion = db.Column(db.String(240))
+    cliente_ubigeo = db.Column(db.String(6))
+    cliente_verificado = db.Column(db.String(10))  # RENIEC | SUNAT | CLIENTES | NULL (a mano)
     # Método único, o "mixto" si se pagó con varios (el detalle está en venta_pago).
     metodo_pago = db.Column(db.String(30), nullable=False, default="efectivo")
     descuento = db.Column(db.Numeric(10, 2), nullable=False, default=0)
@@ -447,6 +454,8 @@ class Venta(db.Model):
             "fecha": iso(self.fecha),
             "cliente_nombre": self.cliente_nombre,
             "cliente_documento": self.cliente_documento,
+            "cliente_direccion": self.cliente_direccion,
+            "cliente_verificado": self.cliente_verificado,
             "metodo_pago": self.metodo_pago,
             "pagos": [p.to_dict() for p in self.pagos]
             or [
