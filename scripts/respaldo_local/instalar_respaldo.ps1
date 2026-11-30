@@ -60,8 +60,10 @@ try {
 } catch { }
 
 # Tarea programada: cada 5 minutos y al iniciar sesion, oculta
-$accion = New-ScheduledTaskAction -Execute 'powershell.exe' `
-    -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$Agente`""
+# wscript + .vbs: powershell -WindowStyle Hidden igual muestra una ventana por un instante
+$Oculto = Join-Path $Destino 'respaldo_oculto.vbs'
+Copy-Item -Path (Join-Path $PSScriptRoot 'respaldo_oculto.vbs') -Destination $Oculto -Force
+$accion = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument "`"$Oculto`""
 $disparadores = @(
     (New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 5)),
     (New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME)
@@ -79,7 +81,7 @@ try {
             -Description $descripcion -Force | Out-Null
     } catch {
         & schtasks.exe /Create /F /TN $Tarea /SC MINUTE /MO 5 `
-            /TR "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \`"$Agente\`"" | Out-Null
+            /TR "wscript.exe \`"$Oculto\`"" | Out-Null
     }
 }
 Write-Host "Tarea programada creada: '$Tarea' (cada 5 minutos y al iniciar sesion)." -ForegroundColor Cyan
