@@ -105,7 +105,7 @@ def obtener(cliente_id):
 def crear():
     require_permiso(PERMISO)
     sp.exigir()
-    cliente_id = sp.valor("sp_cliente_guardar", None, *_datos(request.get_json(silent=True) or {}))
+    cliente_id = sp.llamar("sp_cliente_guardar", None, *_datos(request.get_json(silent=True) or {}))["p_id"]
     db.session.commit()
     return jsonify(cliente=_obtener(cliente_id), mensaje="Cliente registrado."), 201
 
@@ -115,7 +115,7 @@ def crear():
 def editar(cliente_id):
     require_permiso(PERMISO)
     sp.exigir()
-    sp.valor("sp_cliente_guardar", cliente_id, *_datos(request.get_json(silent=True) or {}))
+    sp.llamar("sp_cliente_guardar", cliente_id, *_datos(request.get_json(silent=True) or {}))
     db.session.commit()
     return jsonify(cliente=_obtener(cliente_id), mensaje="Cliente actualizado.")
 
@@ -126,6 +126,6 @@ def cambiar_estado(cliente_id):
     require_permiso(PERMISO)
     sp.exigir()
     activo = bool((request.get_json(silent=True) or {}).get("activo"))
-    sp.valor("sp_cliente_estado", cliente_id, activo)
+    sp.llamar("sp_cliente_estado", cliente_id, activo)
     db.session.commit()
     return jsonify(cliente=_obtener(cliente_id), mensaje="Cliente activado." if activo else "Cliente desactivado.")

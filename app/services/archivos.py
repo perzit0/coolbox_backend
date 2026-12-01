@@ -182,7 +182,7 @@ def borrar(ruta):
         local.unlink(missing_ok=True)
     borrar_nube(ruta)
     if sp.disponibles():
-        sp.valor("sp_archivo_borrar", ruta)
+        sp.llamar("sp_archivo_borrar", ruta)
 
 
 def contiene_documento(ruta, serie, numero):
@@ -203,7 +203,7 @@ def _registrar(ruta, formato, contenido, en_nube, meta):
     datos.update(
         {"ruta": ruta, "formato": formato, "bytes": len(contenido), "sha256": huella(contenido), "en_nube": en_nube}
     )
-    sp.valor("sp_archivo_registrar", sp.json_param(datos))
+    sp.llamar("sp_archivo_registrar", sp.json_param(datos))
 
 
 def guardar(ruta, contenido, formato, meta=None):

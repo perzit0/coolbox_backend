@@ -104,7 +104,8 @@ def listar_ventas():
 
     page = max(request.args.get("page", 1, type=int), 1)
     per_page = min(max(request.args.get("per_page", 20, type=int), 5), 100)
-    total = query.count()
+    # Conteo por la clave (count(id)), no count(*): el profesor pide no usar el asterisco.
+    total = query.with_entities(db.func.count(Venta.id)).order_by(None).scalar()
     ventas = query.order_by(Venta.fecha.desc(), Venta.id.desc()).offset((page - 1) * per_page).limit(per_page).all()
     return jsonify(
         ventas=[v.to_dict(include_detalles=False) for v in ventas],

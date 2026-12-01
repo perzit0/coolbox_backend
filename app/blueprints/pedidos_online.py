@@ -242,7 +242,7 @@ def devolver(pid):
     data = request.get_json(silent=True) or {}
     items = data.get("items")
     autorizacion = consumir_token(data.get("autorizacion_token"), "DEVOLUCION", usuario)
-    devolucion_id = sp.valor(
+    devolucion_id = sp.llamar(
         "sp_pedido_devolver",
         pedido.id,
         usuario.id,
@@ -253,7 +253,7 @@ def devolver(pid):
         sp.json_param(items if isinstance(items, list) else []),
         current_app.config.get("DEVOLUCION_DIAS_MAX", 7),
         current_app.config.get("ZONA_HORARIA_HORAS", -5),
-    )
+    )["p_devolucion_id"]
     db.session.commit()  # devolución, stock y uso del PIN en la misma transacción
     devolucion = db.session.get(PedidoDevolucion, devolucion_id)
     _emitir_nota_devolucion(devolucion)

@@ -658,9 +658,11 @@ def enviar_codigo():
     email = _email((request.get_json(silent=True) or {}).get("email"))
     cfg = current_app.config
     minutos = cfg.get("CODIGO_MINUTOS", 10)
-    recientes = CodigoAcceso.query.filter(
-        CodigoAcceso.email == email, CodigoAcceso.creado_en > ahora() - timedelta(minutes=minutos)
-    ).count()
+    recientes = (
+        db.session.query(db.func.count(CodigoAcceso.id))
+        .filter(CodigoAcceso.email == email, CodigoAcceso.creado_en > ahora() - timedelta(minutes=minutos))
+        .scalar()
+    )
     if recientes >= cfg.get("CODIGO_MAX_ENVIOS", 3):
         raise ApiError("demasiados_codigos", "Ya enviamos varios códigos. Espera unos minutos.", 429)
     codigo = f"{secrets.randbelow(1000000):06d}"

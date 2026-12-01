@@ -66,7 +66,7 @@ def latido():
     _autorizar()
     datos = request.get_json(silent=True) or {}
     campos = ("equipo", "carpeta", "archivos", "bytes", "descargados", "pendientes", "errores")
-    sp.valor("sp_respaldo_latido", sp.json_param({k: datos.get(k) for k in campos}))
+    sp.llamar("sp_respaldo_latido", sp.json_param({k: datos.get(k) for k in campos}))
     db.session.commit()
     return jsonify(ok=True)
 

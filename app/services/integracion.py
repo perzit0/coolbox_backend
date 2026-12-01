@@ -8,12 +8,15 @@ Las empresas se registran desde el panel (tabla integracion_socio): nombre, URL 
 cabecera y token (cifrado). Agregar una empresa nueva no requiere cambiar código.
 
 Flujo de la carga (requerimiento del profesor):
-  1. Se abre un lote (sp_lote_crear).
+  1. Se abre un lote (CALL sp_lote_crear): un registro por cada carga, para saber cuándo
+     se ejecutó, quién la lanzó, cuántos registros trajo y cómo terminó.
   2. Se lee la API de la empresa, página por página, con reintentos si no responde.
-     Cada intento queda en la traza del API (sp_traza_registrar).
-  3. Todo lo recibido se guarda tal cual en la tabla de desembarco (sp_stage_cargar).
-  4. sp_stage_procesar depura y pasa al maestro solo lo válido y no repetido, con la
-     clave única tipo + número de documento.
+     Cada intento queda en la traza del API (CALL sp_traza_registrar).
+  3. Cada registro se convierte en una "entidad" con los mismos campos (normalizar) y
+     se envían en bloques de 500 como un solo parámetro JSON (CALL sp_stage_cargar):
+     10 000 clientes son 20 llamadas, no 10 000.
+  4. CALL sp_stage_procesar pasa todo el lote al maestro de una vez: tabla temporal
+     + MERGE (inserta los nuevos y actualiza los existentes), sin recorrer fila por fila.
 
 El otro grupo puede tener otra estructura (otros nombres de columna, códigos SUNAT en
 vez de texto, nombres y apellidos juntos o separados): se reconocen los nombres más
@@ -157,7 +160,7 @@ def trazar(
         return
     try:
         with db.engine.begin() as conexion:
-            sp.valor(
+            sp.llamar(
                 "sp_traza_registrar",
                 direccion,
                 sistema,
@@ -365,7 +368,7 @@ def guardar_socio(socio_id, data, usuario_id):
         datos["clave_cifrada"], datos["clave_sufijo"] = None, None
     if "activo" in datos:
         datos["activo"] = bool(datos["activo"])
-    nuevo_id = sp.valor("sp_socio_guardar", socio_id, sp.json_param(datos), usuario_id)
+    nuevo_id = sp.llamar("sp_socio_guardar", socio_id, sp.json_param(datos), usuario_id)["p_id"]
     clave_entrante = generar_clave_entrante(nuevo_id) if socio_id is None else None
     db.session.commit()
     return socio_publico(nuevo_id), clave_entrante
@@ -382,7 +385,7 @@ def socio_publico(socio_id):
 def generar_clave_entrante(socio_id):
     """Nuestra clave para que la empresa lea nuestra API. Se muestra una sola vez."""
     clave = secrets.token_urlsafe(32)
-    sp.valor("sp_socio_entrada", socio_id, cifrado.huella(clave), clave[-4:])
+    sp.llamar("sp_socio_entrada", socio_id, cifrado.huella(clave), clave[-4:])
     return clave
 
 
@@ -409,7 +412,7 @@ def migrar_socio_inicial():
         alias, valor = next(iter(entrantes.items()))
         datos["alias"] = [alias]
         datos["entrada_hash"], datos["entrada_sufijo"] = cifrado.huella(valor), valor[-4:]
-    nuevo = sp.valor("sp_socio_migrar", sp.json_param(datos))
+    nuevo = sp.llamar("sp_socio_migrar", sp.json_param(datos))["p_id"]
     db.session.commit()
     return nuevo
 
@@ -563,15 +566,35 @@ def leer_socio(lote_id, socio):
 # ------------------------------------------------------------------ carga a stage y maestro
 
 
+TAMANO_BLOQUE = 500  # registros por llamada a sp_stage_cargar
+
+
 def cargar(lote_id, registros, mapeo=None):
-    """Desembarco en la tabla stage (en bloques) y paso al maestro. Devuelve el resultado."""
+    """Desembarco en la tabla stage (en bloques) y paso al maestro. Devuelve los totales."""
+    # 1) Cada registro de la API se convierte en la misma entidad (mismos campos), venga
+    #    como venga del otro sistema.
     mapeo = _mapeo(mapeo)
     filas = [normalizar(r, mapeo) for r in registros]
-    for i in range(0, len(filas), 500):
-        sp.valor("sp_stage_cargar", lote_id, sp.json_param(filas[i : i + 500]))
+
+    # 2) Desembarco: se guarda lo recibido tal cual, en bloques. Cada bloque es UNA
+    #    llamada con una lista JSON; la base de datos la inserta con un solo INSERT ... SELECT.
+    for i in range(0, len(filas), TAMANO_BLOQUE):
+        sp.llamar("sp_stage_cargar", lote_id, sp.json_param(filas[i : i + TAMANO_BLOQUE]))
         db.session.commit()  # lo recibido queda guardado aunque el procesamiento falle
-    resultado = sp.fila("sp_stage_procesar", lote_id)
-    db.session.commit()
+
+    # 3) Paso al maestro (tabla temporal + MERGE). Si la base de datos falla, el lote se
+    #    cierra con error y lo recibido sigue en la tabla stage para revisarlo.
+    try:
+        resultado = sp.llamar("sp_stage_procesar", lote_id)
+        db.session.commit()
+    except Exception as exc:
+        db.session.rollback()
+        log.error("No se pudo procesar el lote %s: %s", lote_id, exc)
+        sp.llamar("sp_lote_cerrar", lote_id, "error", "No se pudo pasar al maestro de clientes.", None)
+        db.session.commit()
+        if isinstance(exc, ApiError):
+            raise
+        raise ApiError("carga_fallida", "No se pudo pasar los clientes al maestro.", 500) from None
     return resultado
 
 
@@ -580,18 +603,20 @@ def importar_socio(usuario_id, socio):
     sp.exigir()
     if not socio.get("activo", True):
         raise ApiError("empresa_inactiva", f"{socio['nombre']} está desactivada.", 409)
-    lote_id = sp.valor("sp_lote_crear", socio["nombre"], "consulta", _sin_query(socio.get("url")), usuario_id)
+    lote_id = sp.llamar(
+        "sp_lote_crear", socio["nombre"], "consulta", _sin_query(socio.get("url")), usuario_id
+    )["p_lote_id"]
     db.session.commit()
     try:
         registros, intentos = leer_socio(lote_id, socio)
     except IntegracionError as exc:
-        sp.valor("sp_lote_cerrar", lote_id, "error", str(exc), exc.intentos)
+        sp.llamar("sp_lote_cerrar", lote_id, "error", str(exc), exc.intentos)
         db.session.commit()
         return obtener_lote(lote_id)
-    sp.valor("sp_lote_intentos", lote_id, intentos)
+    sp.llamar("sp_lote_intentos", lote_id, intentos)
     db.session.commit()
     if not registros:
-        sp.valor("sp_lote_cerrar", lote_id, "completado", "La API de la empresa no devolvió clientes.", intentos)
+        sp.llamar("sp_lote_cerrar", lote_id, "completado", "La API de la empresa no devolvió clientes.", intentos)
         db.session.commit()
         return obtener_lote(lote_id)
     cargar(lote_id, registros, socio.get("mapeo"))
@@ -606,7 +631,7 @@ def recibir(origen, modo, registros, usuario_id=None, url=None, mapeo=None):
     maximo = int(_cfg("INTEGRACION_MAX_REGISTROS", 5000))
     if len(registros) > maximo:
         raise ApiError("demasiados_registros", f"Se aceptan hasta {maximo} clientes por envío.", 413)
-    lote_id = sp.valor("sp_lote_crear", origen, modo, url, usuario_id)
+    lote_id = sp.llamar("sp_lote_crear", origen, modo, url, usuario_id)["p_lote_id"]
     db.session.commit()
     cargar(lote_id, registros, mapeo)
     return obtener_lote(lote_id)

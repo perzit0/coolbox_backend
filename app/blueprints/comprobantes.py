@@ -263,7 +263,7 @@ def sincronizar():
         for f in sp.filas("sp_comprobantes_listar", None, None, None, None):
             local = None if f["en_nube"] else archivos.resolver(f["ruta"])
             if local and archivos.subir(f["ruta"], local.read_bytes(), f["formato"]):
-                sp.valor("sp_archivo_nube", f["ruta"])
+                sp.llamar("sp_archivo_nube", f["ruta"])
                 resultado["subidos"] += 1
         db.session.commit()
     return jsonify(resultado)
