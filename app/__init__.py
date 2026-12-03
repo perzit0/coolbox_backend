@@ -139,28 +139,31 @@ def create_app(config_object="config.Config"):
     ):
         app.register_blueprint(blueprint, url_prefix="/api")
 
-    
+    # Al arrancar: crea las tablas que falten (los modelos son el plano de las tablas),
+    # instala los procedimientos, funciones y triggers de db/procedimientos.sql y ejecuta
+    # el seed mínimo con procedimientos (permisos y roles sincronizados con
+    # services/roles.py, y administrador inicial; ver scripts/seed_catalogo.py).
+    # Supabase no soporta bien Alembic con el pooler: se usa create_all + migraciones ligeras.
     with app.app_context():
         from . import models  # noqa: F401 - registra los modelos
 
         try:
             db.create_all()
-            from .services.schema import aplicar_migraciones_ligeras
+            from .services.schema import aplicar_migraciones_ligeras, instalar_procedimientos
 
             aplicar_migraciones_ligeras()
+            if instalar_procedimientos():
+                app.logger.info("Procedimientos almacenados instalados (db/procedimientos.sql).")
+        except Exception as exc:  # no bloquear el arranque si la BD no está lista
+            db.session.rollback()
+            app.logger.error("No se pudieron crear las tablas o instalar los procedimientos: %s", exc)
+        try:
             from scripts.seed_catalogo import seed_catalogo_maestro
 
             seed_catalogo_maestro()
-        except Exception as exc:  # no bloquear el arranque si la BD no está lista
+        except Exception as exc:
             db.session.rollback()
             app.logger.warning("No fue posible ejecutar seed automático: %s", exc)
-        try:
-            from .services.schema import instalar_procedimientos
-
-            if instalar_procedimientos():
-                app.logger.info("Procedimientos almacenados instalados (db/procedimientos.sql).")
-        except Exception as exc:
-            app.logger.error("No se pudieron instalar los procedimientos almacenados: %s", exc)
         try:
             from .services.integracion import migrar_socio_inicial
 

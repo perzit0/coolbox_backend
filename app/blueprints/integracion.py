@@ -36,7 +36,7 @@ from ..errors import ApiError
 from ..extensions import db, limiter
 from ..services import integracion as integ
 from ..services import procedimientos as sp
-from .auth import _usuario_actual, require_permiso
+from .auth import require_permiso, usuario_actual
 
 bp = Blueprint("integracion", __name__)
 PERMISO = "integracion.gestionar"
@@ -241,7 +241,7 @@ def socios():
     rol = require_permiso(PERMISO)
     return jsonify(
         socios=integ.socios(),
-        puede_administrar=PERMISO_EMPRESAS in {p.codigo for p in rol.permisos},
+        puede_administrar=PERMISO_EMPRESAS in rol["permisos"],
         disponible=sp.disponibles(),
     )
 
@@ -250,7 +250,7 @@ def socios():
 @jwt_required()
 def crear_socio():
     require_permiso(PERMISO_EMPRESAS)
-    socio, clave = integ.guardar_socio(None, request.get_json(silent=True) or {}, _usuario_actual().id)
+    socio, clave = integ.guardar_socio(None, request.get_json(silent=True) or {}, usuario_actual()["id"])
     return jsonify(socio=socio, clave_entrante=clave, mensaje=f"{socio['nombre']} quedó registrada."), 201
 
 
@@ -260,7 +260,7 @@ def editar_socio(socio_id):
     require_permiso(PERMISO_EMPRESAS)
     data = request.get_json(silent=True) or {}
     data.pop("nombre", None)  # el nombre se fija al crear (lotes y traza lo usan)
-    socio, _ = integ.guardar_socio(socio_id, data, _usuario_actual().id)
+    socio, _ = integ.guardar_socio(socio_id, data, usuario_actual()["id"])
     return jsonify(socio=socio)
 
 
@@ -305,7 +305,7 @@ def probar(socio_id):
 @jwt_required()
 def importar(socio_id):
     require_permiso(PERMISO)
-    lote = integ.importar_socio(_usuario_actual().id, _socio(socio_id))
+    lote = integ.importar_socio(usuario_actual()["id"], _socio(socio_id))
     return jsonify(lote=lote), (201 if lote["estado"] == "completado" else 502)
 
 
@@ -317,7 +317,7 @@ def importar_archivo(socio_id):
     data = request.get_json(silent=True) or {}
     registros = integ.extraer_registros(data.get("registros") if "registros" in data else data)
     archivo = "archivo: " + str(data.get("archivo") or "clientes.json")[:120]
-    lote = integ.recibir(socio["nombre"], "archivo", registros, _usuario_actual().id, archivo, socio.get("mapeo"))
+    lote = integ.recibir(socio["nombre"], "archivo", registros, usuario_actual()["id"], archivo, socio.get("mapeo"))
     return jsonify(lote=lote), 201
 
 

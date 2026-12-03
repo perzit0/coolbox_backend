@@ -18,9 +18,7 @@ from sqlalchemy import CheckConstraint, ForeignKey, UniqueConstraint
 from sqlalchemy.dialects.postgresql import JSONB
 
 from .extensions import db
-from .models import ahora
 
-TIPOS_DOCUMENTO = ("DNI", "CE", "RUC", "PASAPORTE")
 ORIGENES = ("caja", "tienda", "manual", "integracion")
 
 # JSONB en PostgreSQL (Supabase); JSON simple en SQLite para las pruebas locales.
@@ -44,11 +42,11 @@ class MaestroCliente(db.Model):
     email = db.Column(db.String(160))
     telefono = db.Column(db.String(20))
     direccion = db.Column(db.String(240))
-    origen = db.Column(db.String(15), nullable=False, default="manual")
+    origen = db.Column(db.String(15), nullable=False)
     origen_detalle = db.Column(db.String(80))  # p. ej. "Grupo 5" o el código de la venta
-    activo = db.Column(db.Boolean, nullable=False, default=True)
-    fecha_registro = db.Column(db.DateTime(timezone=True), nullable=False, default=ahora)
-    fecha_actualizacion = db.Column(db.DateTime(timezone=True), nullable=False, default=ahora, index=True)
+    activo = db.Column(db.Boolean, nullable=False)
+    fecha_registro = db.Column(db.DateTime(timezone=True), nullable=False)
+    fecha_actualizacion = db.Column(db.DateTime(timezone=True), nullable=False, index=True)
 
 
 class IntegracionLote(db.Model):
@@ -57,17 +55,17 @@ class IntegracionLote(db.Model):
     origen = db.Column(db.String(80), nullable=False)  # sistema que envía los clientes
     modo = db.Column(db.String(15), nullable=False)  # consulta | recepcion | archivo
     url = db.Column(db.String(300))
-    estado = db.Column(db.String(15), nullable=False, default="en_proceso")  # en_proceso | completado | error
-    intentos = db.Column(db.Integer, nullable=False, default=0)
-    total = db.Column(db.Integer, nullable=False, default=0)
-    insertados = db.Column(db.Integer, nullable=False, default=0)
-    actualizados = db.Column(db.Integer, nullable=False, default=0)
-    sin_cambios = db.Column(db.Integer, nullable=False, default=0)
-    duplicados = db.Column(db.Integer, nullable=False, default=0)
-    rechazados = db.Column(db.Integer, nullable=False, default=0)
+    estado = db.Column(db.String(15), nullable=False)  # en_proceso | completado | error
+    intentos = db.Column(db.Integer, nullable=False)
+    total = db.Column(db.Integer, nullable=False)
+    insertados = db.Column(db.Integer, nullable=False)
+    actualizados = db.Column(db.Integer, nullable=False)
+    sin_cambios = db.Column(db.Integer, nullable=False)
+    duplicados = db.Column(db.Integer, nullable=False)
+    rechazados = db.Column(db.Integer, nullable=False)
     mensaje = db.Column(db.String(300))
     usuario_id = db.Column(db.Integer, ForeignKey("usuario.id", ondelete="SET NULL"))
-    fecha_inicio = db.Column(db.DateTime(timezone=True), nullable=False, default=ahora, index=True)
+    fecha_inicio = db.Column(db.DateTime(timezone=True), nullable=False, index=True)
     fecha_fin = db.Column(db.DateTime(timezone=True))
 
 
@@ -85,10 +83,10 @@ class ClienteStage(db.Model):
     email = db.Column(db.String(200))
     telefono = db.Column(db.String(40))
     direccion = db.Column(db.String(240))
-    estado = db.Column(db.String(15), nullable=False, default="pendiente")
+    estado = db.Column(db.String(15), nullable=False)
     mensaje = db.Column(db.String(200))
     cliente_id = db.Column(db.Integer, ForeignKey("maestro_cliente.id", ondelete="SET NULL"))
-    fecha_carga = db.Column(db.DateTime(timezone=True), nullable=False, default=ahora)
+    fecha_carga = db.Column(db.DateTime(timezone=True), nullable=False)
 
 
 class ApiTraza(db.Model):
@@ -99,14 +97,14 @@ class ApiTraza(db.Model):
     metodo = db.Column(db.String(8), nullable=False)
     endpoint = db.Column(db.String(300), nullable=False)
     estado_http = db.Column(db.Integer)
-    exito = db.Column(db.Boolean, nullable=False, default=False)
-    intento = db.Column(db.Integer, nullable=False, default=1)
+    exito = db.Column(db.Boolean, nullable=False)
+    intento = db.Column(db.Integer, nullable=False)
     duracion_ms = db.Column(db.Integer)
     registros = db.Column(db.Integer)
     mensaje = db.Column(db.String(300))
     ip = db.Column(db.String(64))
     lote_id = db.Column(db.Integer, ForeignKey("integracion_lote.id", ondelete="SET NULL"))
-    fecha = db.Column(db.DateTime(timezone=True), nullable=False, default=ahora, index=True)
+    fecha = db.Column(db.DateTime(timezone=True), nullable=False, index=True)
 
 
 class IntegracionSocio(db.Model):
@@ -114,14 +112,14 @@ class IntegracionSocio(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     nombre = db.Column(db.String(80), nullable=False, unique=True)  # nombre comercial de la empresa
     url = db.Column(db.String(300), nullable=False)  # API de clientes de la empresa (vuelta)
-    header = db.Column(db.String(60), nullable=False, default="X-API-Key")
+    header = db.Column(db.String(60), nullable=False)
     esquema = db.Column(db.String(20))  # p. ej. "Bearer" si su API lo pide
     clave_cifrada = db.Column(db.Text)  # token de su API, cifrado con Fernet
     clave_sufijo = db.Column(db.String(4))  # últimos 4 caracteres, solo para mostrar
     entrada_hash = db.Column(db.String(64), unique=True)  # SHA-256 de la clave que les damos (ida)
     entrada_sufijo = db.Column(db.String(4))
     mapeo = db.Column(JSON_DOC)  # nombres de sus campos si no son los comunes
-    activo = db.Column(db.Boolean, nullable=False, default=True)
+    activo = db.Column(db.Boolean, nullable=False)
     usuario_id = db.Column(db.Integer, ForeignKey("usuario.id", ondelete="SET NULL"))
-    fecha_registro = db.Column(db.DateTime(timezone=True), nullable=False, default=ahora)
-    fecha_actualizacion = db.Column(db.DateTime(timezone=True), nullable=False, default=ahora)
+    fecha_registro = db.Column(db.DateTime(timezone=True), nullable=False)
+    fecha_actualizacion = db.Column(db.DateTime(timezone=True), nullable=False)

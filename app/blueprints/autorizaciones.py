@@ -11,10 +11,9 @@ from flask_jwt_extended import jwt_required
 
 from ..errors import ApiError
 from ..extensions import limiter
-from ..models import Autorizacion, Usuario
 from ..services import autorizacion as svc
-from ..services.caja import caja_abierta_de
-from .auth import _usuario_actual, _usuario_actual_o_404, require_permiso
+from ..services import procedimientos as sp
+from .auth import require_permiso, sesion, usuario_actual
 
 bp = Blueprint("autorizaciones", __name__)
 
@@ -22,11 +21,12 @@ bp = Blueprint("autorizaciones", __name__)
 @bp.get("/autorizaciones/catalogo")
 @jwt_required()
 def catalogo():
-    _usuario_actual_o_404()  # solo personal de la tienda (no sesiones de clientes)
+    sesion()  # solo personal de la tienda (no sesiones de clientes)
+    cat = sp.fila("sp_aut_catalogo")
     return jsonify(
-        acciones=[{"codigo": k, "nombre": v} for k, v in svc.ACCIONES.items()],
-        motivos=[{"codigo": k, "nombre": v} for k, v in svc.MOTIVOS.items()],
-        token_segundos=svc.token_segundos(),
+        acciones=cat["acciones"],
+        motivos=cat["motivos"],
+        token_segundos=current_app.config.get("PIN_TOKEN_SEGUNDOS", 90),
     )
 
 
@@ -37,24 +37,7 @@ def supervisores():
         require_permiso("caja.operar")
     except ApiError:
         require_permiso("pedidos.gestionar")  # devoluciones de pedidos online
-    yo = _usuario_actual()
-    candidatos = Usuario.query.filter_by(estado="activo").order_by(Usuario.nombres).all()
-    lista = [
-        {
-            "id": u.id,
-            "nombre": u.nombre_completo,
-            "tiene_pin": bool(u.pin_hash),
-            "rol": next(
-                (r.nombre for r in u.roles if not r.es_admin and any(p.codigo == "caja.autorizar" for p in r.permisos)),
-                "Administrador",
-            ),
-        }
-        for u in candidatos
-        if u.id != yo.id and u.puede_autorizar
-    ]
-    # Primero los Supervisores de Caja, luego los administradores
-    lista.sort(key=lambda s: (s["rol"] == "Administrador", not s["tiene_pin"], s["nombre"]))
-    return jsonify(supervisores=lista)
+    return jsonify(supervisores=sp.columna("sp_supervisores", "supervisor", usuario_actual()["id"]))
 
 
 @bp.post("/autorizaciones")
@@ -70,19 +53,14 @@ def solicitar():
         if accion != "DEVOLUCION":
             raise
         require_permiso("pedidos.gestionar")
-    usuario = _usuario_actual()
-    caja = caja_abierta_de(usuario)
-    # Reimpresión y devolución online no mueven efectivo de la gaveta: no exigen caja abierta
-    # (la devolución en caja sí la exige en su propio endpoint).
-    if not caja and accion not in ("REIMPRESION", "DEVOLUCION"):
-        raise ApiError("caja_cerrada", "Debe tener su caja abierta para solicitar autorizaciones.", 409)
-    registro, token = svc.solicitar(usuario, caja, data)
+    # La caja abierta se exige en la base de datos (salvo reimpresión y devolución online).
+    autorizacion, token, expira = svc.solicitar(usuario_actual()["id"], data)
     return (
         jsonify(
-            autorizacion=registro.to_dict(),
+            autorizacion=autorizacion,
             token=token,
-            expira_en=registro.expira_en.isoformat() if registro.expira_en else None,
-            supervisor_nombre=registro.supervisor.nombre_completo if registro.supervisor else None,
+            expira_en=expira,
+            supervisor_nombre=autorizacion["supervisor_nombre"],
         ),
         201,
     )
@@ -92,19 +70,18 @@ def solicitar():
 @jwt_required()
 def bitacora():
     require_permiso("caja.supervisar")
-    from .ventas import rango_fechas
-
-    inicio, fin = rango_fechas(request.args.get("desde"), request.args.get("hasta"))
-    query = Autorizacion.query
-    if inicio:
-        query = query.filter(Autorizacion.fecha >= inicio)
-    if fin:
-        query = query.filter(Autorizacion.fecha < fin)
-    caja_id = request.args.get("caja_id", type=int)
-    if caja_id:
-        query = query.filter(Autorizacion.caja_id == caja_id)
-    resultado = request.args.get("resultado")
-    if resultado:
-        query = query.filter(Autorizacion.resultado == resultado)
-    registros = query.order_by(Autorizacion.fecha.desc()).limit(300).all()
-    return jsonify(autorizaciones=[a.to_dict() for a in registros], acciones=svc.ACCIONES, motivos=svc.MOTIVOS)
+    registros = sp.columna(
+        "sp_autorizaciones_listar",
+        "autorizacion",
+        request.args.get("desde"),
+        request.args.get("hasta"),
+        request.args.get("caja_id", type=int),
+        request.args.get("resultado"),
+        sp.cfg(),
+    )
+    cat = sp.fila("sp_aut_catalogo")
+    return jsonify(
+        autorizaciones=registros,
+        acciones={a["codigo"]: a["nombre"] for a in cat["acciones"]},
+        motivos={m["codigo"]: m["nombre"] for m in cat["motivos"]},
+    )

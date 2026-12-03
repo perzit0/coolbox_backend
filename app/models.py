@@ -8,32 +8,16 @@ el mismo login; si el usuario tiene más de un rol, elige con cuál trabajar
 acciones que puede realizar durante la sesión.
 
 Catálogo: Familia -> Subfamilia, más Marca. El SKU de 8 dígitos se arma con
-esos códigos (ver app/services/catalogo.py).
+esos códigos (lo calcula la base de datos: sp_sku_calcular).
+
+v7.0: estas clases son solo el PLANO de las tablas (columnas, llaves, índices y
+restricciones) con el que db.create_all() crea la base. No hay lógica aquí: toda lectura
+y escritura de negocio la hacen los procedimientos y funciones de db/procedimientos.sql.
 """
 
-from datetime import datetime, date, timezone
-from decimal import Decimal
-
 from sqlalchemy import CheckConstraint, ForeignKey, UniqueConstraint
-from sqlalchemy.orm import relationship
-from werkzeug.security import check_password_hash, generate_password_hash
 
 from .extensions import db
-from .services.catalogo import descomponer_sku
-
-
-def ahora():
-    """Fecha/hora actual en UTC (con zona horaria)."""
-    return datetime.now(timezone.utc)
-
-
-def iso(dt):
-    """Serializa fechas como ISO-8601 en UTC (SQLite las devuelve sin zona)."""
-    if not dt:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.isoformat()
 
 
 # Tabla puente Usuario <-> Rol (relación N a N)
@@ -59,9 +43,6 @@ class Permiso(db.Model):
     codigo = db.Column(db.String(60), nullable=False, unique=True)
     descripcion = db.Column(db.String(200), nullable=False)
 
-    def to_dict(self):
-        return {"id": self.id, "codigo": self.codigo, "descripcion": self.descripcion}
-
 
 class Rol(db.Model):
     """Rol funcional dentro de Coolbox."""
@@ -71,21 +52,7 @@ class Rol(db.Model):
     codigo = db.Column(db.String(40), nullable=False, unique=True)
     nombre = db.Column(db.String(80), nullable=False)
     descripcion = db.Column(db.String(240), nullable=False)
-    es_admin = db.Column(db.Boolean, nullable=False, default=False)
-
-    permisos = relationship("Permiso", secondary=rol_permiso, backref="roles")
-
-    def to_dict(self, include_permisos=True):
-        data = {
-            "id": self.id,
-            "codigo": self.codigo,
-            "nombre": self.nombre,
-            "descripcion": self.descripcion,
-            "es_admin": self.es_admin,
-        }
-        if include_permisos:
-            data["permisos"] = sorted(p.codigo for p in self.permisos)
-        return data
+    es_admin = db.Column(db.Boolean, nullable=False)
 
 
 class Usuario(db.Model):
@@ -101,70 +68,18 @@ class Usuario(db.Model):
     telefono = db.Column(db.String(20))
     direccion = db.Column(db.String(200))
     password_hash = db.Column(db.String(255), nullable=False)
-    estado = db.Column(db.String(12), nullable=False, default="activo")  # activo | inactivo
-    fecha_ingreso = db.Column(db.Date, nullable=False, default=date.today)
-    creado_en = db.Column(db.DateTime(timezone=True), nullable=False, default=ahora)
+    estado = db.Column(db.String(12), nullable=False)  # activo | inactivo
+    fecha_ingreso = db.Column(db.Date, nullable=False)
+    creado_en = db.Column(db.DateTime(timezone=True), nullable=False)
     # Seguridad de la cuenta
-    debe_cambiar_password = db.Column(db.Boolean, nullable=False, default=False)
-    intentos_fallidos = db.Column(db.Integer, nullable=False, default=0)
+    debe_cambiar_password = db.Column(db.Boolean, nullable=False)
+    intentos_fallidos = db.Column(db.Integer, nullable=False)
     bloqueado_hasta = db.Column(db.DateTime(timezone=True))
     ultimo_acceso = db.Column(db.DateTime(timezone=True))
     # PIN de supervisor: autoriza acciones restringidas en la caja de otro usuario
     pin_hash = db.Column(db.String(255))
-    pin_intentos = db.Column(db.Integer, nullable=False, default=0)
+    pin_intentos = db.Column(db.Integer, nullable=False)
     pin_bloqueado_hasta = db.Column(db.DateTime(timezone=True))
-
-    roles = relationship("Rol", secondary=usuario_rol, backref="usuarios")
-
-    def set_password(self, raw):
-        self.password_hash = generate_password_hash(raw)
-
-    def check_password(self, raw):
-        return check_password_hash(self.password_hash, raw)
-
-    def set_pin(self, raw):
-        self.pin_hash = generate_password_hash(raw)
-        self.pin_intentos = 0
-        self.pin_bloqueado_hasta = None
-
-    def check_pin(self, raw):
-        return bool(self.pin_hash) and check_password_hash(self.pin_hash, raw or "")
-
-    @property
-    def puede_autorizar(self):
-        """Tiene algún rol con el permiso caja.autorizar (Supervisor de Caja o Administrador)."""
-        return any(p.codigo == "caja.autorizar" for r in self.roles for p in r.permisos)
-
-    @property
-    def nombre_completo(self):
-        return f"{self.nombres} {self.apellido_paterno} {self.apellido_materno}".strip()
-
-    @property
-    def es_administrador(self):
-        return any(r.es_admin for r in self.roles)
-
-    def to_dict(self, include_roles=True):
-        data = {
-            "id": self.id,
-            "dni": self.dni,
-            "nombres": self.nombres,
-            "apellido_paterno": self.apellido_paterno,
-            "apellido_materno": self.apellido_materno,
-            "nombre_completo": self.nombre_completo,
-            "email": self.email,
-            "telefono": self.telefono,
-            "direccion": self.direccion,
-            "estado": self.estado,
-            "fecha_ingreso": self.fecha_ingreso.isoformat() if self.fecha_ingreso else None,
-            "es_administrador": self.es_administrador,
-            "debe_cambiar_password": bool(self.debe_cambiar_password),
-            "ultimo_acceso": iso(self.ultimo_acceso),
-            "puede_autorizar": self.puede_autorizar,
-            "tiene_pin": bool(self.pin_hash),
-        }
-        if include_roles:
-            data["roles"] = [r.to_dict(include_permisos=True) for r in self.roles]
-        return data
 
 
 class Familia(db.Model):
@@ -175,15 +90,6 @@ class Familia(db.Model):
     codigo = db.Column(db.String(2), unique=True)  # "10", "20", ...
     nombre = db.Column(db.String(80), nullable=False, unique=True)
     descripcion = db.Column(db.String(200))
-
-    productos = relationship("Producto", back_populates="familia")
-    subfamilias = relationship("Subfamilia", back_populates="familia", order_by="Subfamilia.codigo")
-
-    def to_dict(self, include_subfamilias=False):
-        data = {"id": self.id, "codigo": self.codigo, "nombre": self.nombre, "descripcion": self.descripcion}
-        if include_subfamilias:
-            data["subfamilias"] = [s.to_dict() for s in self.subfamilias]
-        return data
 
 
 class Subfamilia(db.Model):
@@ -196,11 +102,6 @@ class Subfamilia(db.Model):
     codigo = db.Column(db.String(2), nullable=False)
     nombre = db.Column(db.String(80), nullable=False)
 
-    familia = relationship("Familia", back_populates="subfamilias")
-
-    def to_dict(self):
-        return {"id": self.id, "familia_id": self.familia_id, "codigo": self.codigo, "nombre": self.nombre}
-
 
 class Marca(db.Model):
     """Marca comercial (tercer nivel del SKU)."""
@@ -209,9 +110,6 @@ class Marca(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     codigo = db.Column(db.String(2), nullable=False, unique=True)
     nombre = db.Column(db.String(80), nullable=False, unique=True)
-
-    def to_dict(self):
-        return {"id": self.id, "codigo": self.codigo, "nombre": self.nombre}
 
 
 class Producto(db.Model):
@@ -231,59 +129,22 @@ class Producto(db.Model):
     subfamilia_id = db.Column(db.Integer, ForeignKey("subfamilia.id", ondelete="RESTRICT"))
     marca_id = db.Column(db.Integer, ForeignKey("marca.id", ondelete="RESTRICT"))
     precio = db.Column(db.Numeric(10, 2), nullable=False)
-    stock = db.Column(db.Integer, nullable=False, default=0)
-    stock_minimo = db.Column(db.Integer, nullable=False, default=5)
-    activo = db.Column(db.Boolean, nullable=False, default=True)
+    stock = db.Column(db.Integer, nullable=False)
+    stock_minimo = db.Column(db.Integer, nullable=False)
+    activo = db.Column(db.Boolean, nullable=False)
     # URL pública (https://...) o imagen subida como data URL (data:image/jpeg;base64,...)
     imagen_url = db.Column(db.Text)
-
-    familia = relationship("Familia", back_populates="productos", lazy="joined")
-    subfamilia = relationship("Subfamilia", lazy="joined")
-    marca = relationship("Marca", lazy="joined")
-
-    @property
-    def estado_stock(self):
-        if self.stock <= 0:
-            return "agotado"
-        if self.stock <= self.stock_minimo:
-            return "bajo"
-        return "normal"
-
-    def to_dict(self):
-        return {
-            "id": self.id,
-            "sku": self.sku,
-            "sku_partes": descomponer_sku(self.sku),
-            "codigo": self.codigo,
-            "nombre": self.nombre,
-            "descripcion": self.descripcion,
-            "familia_id": self.categoria_id,
-            "familia": self.familia.nombre if self.familia else None,
-            "subfamilia_id": self.subfamilia_id,
-            "subfamilia": self.subfamilia.nombre if self.subfamilia else None,
-            "marca_id": self.marca_id,
-            "marca": self.marca.nombre if self.marca else None,
-            # Compatibilidad con versiones anteriores del frontend
-            "categoria_id": self.categoria_id,
-            "categoria": self.familia.nombre if self.familia else None,
-            "precio": float(self.precio),
-            "stock": self.stock,
-            "stock_minimo": self.stock_minimo,
-            "estado_stock": self.estado_stock,
-            "activo": self.activo,
-            "imagen_url": self.imagen_url,
-        }
 
 
 class MovimientoStock(db.Model):
     """Traza interna de stock (auditoría): cada cambio queda registrado con su motivo y autor.
 
-    La escribe services/inventario.mover_stock(): alta de producto, Almacén, ventas, anulaciones,
+    La escribe el procedimiento sp_stock_mover: alta de producto, Almacén, ventas, anulaciones,
     devoluciones y pedidos de la tienda online.
     """
 
     __tablename__ = "movimiento_stock"
-    TIPOS = ("inicial", "entrada", "salida", "ajuste", "venta", "anulacion", "pedido_web", "cancel_web", "devolucion")
+    # tipo: inicial | entrada | salida | ajuste | venta | anulacion | pedido_web | cancel_web | devolucion
 
     id = db.Column(db.Integer, primary_key=True)
     producto_id = db.Column(db.Integer, ForeignKey("producto.id", ondelete="CASCADE"), nullable=False, index=True)
@@ -294,11 +155,7 @@ class MovimientoStock(db.Model):
     motivo = db.Column(db.String(240))
     usuario_id = db.Column(db.Integer, ForeignKey("usuario.id", ondelete="SET NULL"))
     venta_id = db.Column(db.Integer, ForeignKey("venta.id", ondelete="SET NULL"))
-    fecha = db.Column(db.DateTime(timezone=True), nullable=False, default=ahora, index=True)
-
-    producto = relationship("Producto")
-    usuario = relationship("Usuario")
-    venta = relationship("Venta")
+    fecha = db.Column(db.DateTime(timezone=True), nullable=False, index=True)
 
 
 class Caja(db.Model):
@@ -314,9 +171,9 @@ class Caja(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     codigo = db.Column(db.String(20), nullable=False, unique=True)  # C-000001
     usuario_id = db.Column(db.Integer, ForeignKey("usuario.id", ondelete="RESTRICT"), nullable=False, index=True)
-    estado = db.Column(db.String(10), nullable=False, default="abierta")  # abierta | cerrada
-    fecha_apertura = db.Column(db.DateTime(timezone=True), nullable=False, default=ahora)
-    monto_apertura = db.Column(db.Numeric(10, 2), nullable=False, default=0)
+    estado = db.Column(db.String(10), nullable=False)  # abierta | cerrada
+    fecha_apertura = db.Column(db.DateTime(timezone=True), nullable=False, index=True)
+    monto_apertura = db.Column(db.Numeric(10, 2), nullable=False)
     # Arqueo (se completa al cerrar)
     fecha_cierre = db.Column(db.DateTime(timezone=True))
     efectivo_esperado = db.Column(db.Numeric(10, 2))
@@ -328,40 +185,16 @@ class Caja(db.Model):
     conciliacion_json = db.Column(db.Text)
     autorizacion_cierre_id = db.Column(db.Integer)  # si cerró con diferencia, quién lo autorizó
 
-    usuario = relationship("Usuario")
-    ventas = relationship("Venta", back_populates="caja", order_by="Venta.id")
-    movimientos = relationship("MovimientoCaja", back_populates="caja", order_by="MovimientoCaja.id")
-    devoluciones = relationship("Devolucion", back_populates="caja", order_by="Devolucion.id")
-
-    def to_dict(self):
-        def num(v):
-            return float(v) if v is not None else None
-
-        return {
-            "id": self.id,
-            "codigo": self.codigo,
-            "usuario_id": self.usuario_id,
-            "usuario_nombre": self.usuario.nombre_completo if self.usuario else None,
-            "estado": self.estado,
-            "fecha_apertura": iso(self.fecha_apertura),
-            "monto_apertura": num(self.monto_apertura),
-            "fecha_cierre": iso(self.fecha_cierre),
-            "efectivo_esperado": num(self.efectivo_esperado),
-            "efectivo_contado": num(self.efectivo_contado),
-            "diferencia": num(self.diferencia),
-            "observacion_cierre": self.observacion_cierre,
-        }
-
 
 class Venta(db.Model):
     __tablename__ = "venta"
-    # Medio de pago: efectivo | tarjeta (POS) | yape | plin (ver services/pagos.py); "qr" solo en ventas antiguas.
+    # Medio de pago: efectivo | tarjeta (POS) | yape | plin (ver sp_pagos_catalogo); "qr" solo en ventas antiguas.
 
     id = db.Column(db.Integer, primary_key=True)
     codigo = db.Column(db.String(20), nullable=False, unique=True)  # V-000001
-    usuario_id = db.Column(db.Integer, ForeignKey("usuario.id", ondelete="RESTRICT"), nullable=False)
+    usuario_id = db.Column(db.Integer, ForeignKey("usuario.id", ondelete="RESTRICT"), nullable=False, index=True)
     rol_id = db.Column(db.Integer, ForeignKey("rol.id", ondelete="RESTRICT"), nullable=False)
-    fecha = db.Column(db.DateTime(timezone=True), nullable=False, default=ahora)
+    fecha = db.Column(db.DateTime(timezone=True), nullable=False, index=True)
     # Nombre o razón social del cliente: obligatorio al registrar la venta.
     cliente_nombre = db.Column(db.String(180))
     # DNI/CE/RUC del cliente: obligatorio en toda boleta o factura.
@@ -374,14 +207,14 @@ class Venta(db.Model):
     cliente_ubigeo = db.Column(db.String(6))
     cliente_verificado = db.Column(db.String(10))  # RENIEC | SUNAT | CLIENTES | NULL (a mano)
     # Medio con el que se cobró la venta (uno solo); el detalle del cobro está en venta_pago.
-    metodo_pago = db.Column(db.String(30), nullable=False, default="efectivo")
-    descuento = db.Column(db.Numeric(10, 2), nullable=False, default=0)
-    subtotal = db.Column(db.Numeric(10, 2), nullable=False, default=0)
-    igv = db.Column(db.Numeric(10, 2), nullable=False, default=0)
-    total = db.Column(db.Numeric(10, 2), nullable=False, default=0)
+    metodo_pago = db.Column(db.String(30), nullable=False)
+    descuento = db.Column(db.Numeric(10, 2), nullable=False)
+    subtotal = db.Column(db.Numeric(10, 2), nullable=False)
+    igv = db.Column(db.Numeric(10, 2), nullable=False)
+    total = db.Column(db.Numeric(10, 2), nullable=False)
     monto_recibido = db.Column(db.Numeric(10, 2))  # solo pagos en efectivo
     vuelto = db.Column(db.Numeric(10, 2))
-    estado = db.Column(db.String(15), nullable=False, default="completada")  # completada | anulada
+    estado = db.Column(db.String(15), nullable=False)  # completada | anulada
     # Trazabilidad de la anulación
     anulada_por_id = db.Column(db.Integer, ForeignKey("usuario.id", ondelete="SET NULL"))
     fecha_anulacion = db.Column(db.DateTime(timezone=True))
@@ -398,98 +231,9 @@ class Venta(db.Model):
     comprobante_pdf = db.Column(db.String(300))  # ruta relativa del PDF guardado
     comprobante_xml = db.Column(db.String(300))  # ruta relativa del XML guardado
     comprobante_cdr = db.Column(db.String(300))  # constancia de recepción de la SUNAT (zip)
-    estado_sunat = db.Column(db.String(15), nullable=False, default="pendiente")  # pendiente | aceptado | error | no_aplica
+    estado_sunat = db.Column(db.String(15), nullable=False)  # pendiente | aceptado | error | no_aplica
     sunat_mensaje = db.Column(db.String(300))
-    sunat_intentos = db.Column(db.Integer, nullable=False, default=0)
-
-    caja = relationship("Caja", back_populates="ventas")
-    usuario = relationship("Usuario", foreign_keys=[usuario_id])
-    anulada_por = relationship("Usuario", foreign_keys=[anulada_por_id])
-    autorizada_por = relationship("Usuario", foreign_keys=[autorizada_por_id])
-    rol = relationship("Rol")
-    detalles = relationship("VentaDetalle", back_populates="venta", cascade="all, delete-orphan", lazy="selectin")
-    pagos = relationship(
-        "VentaPago", back_populates="venta", cascade="all, delete-orphan", order_by="VentaPago.id", lazy="selectin"
-    )
-    devoluciones = relationship("Devolucion", back_populates="venta", order_by="Devolucion.id", lazy="selectin")
-
-    @property
-    def monto_devuelto(self):
-        return sum((Decimal(str(d.total)) for d in self.devoluciones), Decimal("0"))
-
-    @property
-    def estado_devolucion(self):
-        """ninguna | parcial | total (según las unidades devueltas)."""
-        if not self.devoluciones:
-            return "ninguna"
-        if all(d.cantidad_devuelta >= d.cantidad for d in self.detalles):
-            return "total"
-        return "parcial"
-
-    def pagos_efectivos(self):
-        """[(metodo, monto)] cobrados en la venta (caja, reportes y devoluciones lo usan).
-
-        Toda venta nueva tiene una sola fila en venta_pago. Se devuelve una lista para
-        leer igual las ventas guardadas antes: las más antiguas no tienen fila en
-        venta_pago y se arma con `metodo_pago` y el total.
-        """
-        if self.pagos:
-            return [(p.metodo, Decimal(str(p.monto))) for p in self.pagos]
-        return [(self.metodo_pago, Decimal(str(self.total)))]
-
-    def to_dict(self, include_detalles=True):
-        data = {
-            "id": self.id,
-            "codigo": self.codigo,
-            "usuario_id": self.usuario_id,
-            "usuario_nombre": self.usuario.nombre_completo if self.usuario else None,
-            "rol": self.rol.nombre if self.rol else None,
-            "fecha": iso(self.fecha),
-            "cliente_nombre": self.cliente_nombre,
-            "cliente_documento": self.cliente_documento,
-            "cliente_direccion": self.cliente_direccion,
-            "cliente_verificado": self.cliente_verificado,
-            "metodo_pago": self.metodo_pago,
-            "pagos": [p.to_dict() for p in self.pagos]
-            or [
-                {
-                    "metodo": self.metodo_pago,
-                    "monto": float(self.total),
-                    "proveedor": None,
-                    "nro_operacion": None,
-                    "monto_recibido": float(self.monto_recibido) if self.monto_recibido is not None else None,
-                    "vuelto": float(self.vuelto) if self.vuelto is not None else None,
-                }
-            ],
-            "descuento": float(self.descuento or 0),
-            "subtotal": float(self.subtotal),
-            "igv": float(self.igv),
-            "total": float(self.total),
-            "monto_recibido": float(self.monto_recibido) if self.monto_recibido is not None else None,
-            "vuelto": float(self.vuelto) if self.vuelto is not None else None,
-            "estado": self.estado,
-            "anulada_por": self.anulada_por.nombre_completo if self.anulada_por else None,
-            "fecha_anulacion": iso(self.fecha_anulacion),
-            "motivo_anulacion": self.motivo_anulacion,
-            "autorizada_por": self.autorizada_por.nombre_completo if self.autorizada_por else None,
-            "cantidad_items": sum(d.cantidad for d in self.detalles),
-            "caja_id": self.caja_id,
-            "caja_codigo": self.caja.codigo if self.caja else None,
-            "caja_estado": self.caja.estado if self.caja else None,
-            "tipo_comprobante": self.tipo_comprobante,
-            "comprobante": f"{self.comprobante_serie}-{self.comprobante_numero}" if self.comprobante_serie else None,
-            "estado_sunat": self.estado_sunat,
-            "sunat_mensaje": self.sunat_mensaje,
-            "tiene_pdf": bool(self.comprobante_pdf),
-            "tiene_xml": bool(self.comprobante_xml),
-            "tiene_cdr": bool(self.comprobante_cdr),
-            "monto_devuelto": float(self.monto_devuelto),
-            "estado_devolucion": self.estado_devolucion,
-        }
-        if include_detalles:
-            data["detalles"] = [d.to_dict() for d in self.detalles]
-            data["devoluciones"] = [d.to_dict() for d in self.devoluciones]
-        return data
+    sunat_intentos = db.Column(db.Integer, nullable=False)
 
 
 class VentaDetalle(db.Model):
@@ -503,33 +247,9 @@ class VentaDetalle(db.Model):
     subtotal = db.Column(db.Numeric(10, 2), nullable=False)  # neto de la promoción
     # Promoción aplicada a la línea (2x1, % de descuento...). Se guarda el nombre
     # para que el ticket siga mostrándolo aunque la promoción se edite o venza.
-    descuento = db.Column(db.Numeric(10, 2), nullable=False, default=0)
+    descuento = db.Column(db.Numeric(10, 2), nullable=False)
     promocion_id = db.Column(db.Integer)
     promocion_nombre = db.Column(db.String(120))
-
-    venta = relationship("Venta", back_populates="detalles")
-    producto = relationship("Producto", lazy="joined")
-    devueltos = relationship("DevolucionDetalle", back_populates="venta_detalle", lazy="selectin")
-
-    @property
-    def cantidad_devuelta(self):
-        return sum(d.cantidad for d in self.devueltos)
-
-    def to_dict(self):
-        return {
-            "id": self.id,
-            "cantidad_devuelta": self.cantidad_devuelta,
-            "producto_id": self.producto_id,
-            "producto_sku": self.producto.sku if self.producto else None,
-            "producto_codigo": self.producto.codigo if self.producto else None,
-            "producto_nombre": self.producto.nombre if self.producto else None,
-            "producto_imagen_url": self.producto.imagen_url if self.producto else None,
-            "cantidad": self.cantidad,
-            "precio_unitario": float(self.precio_unitario),
-            "subtotal": float(self.subtotal),
-            "descuento": float(self.descuento or 0),
-            "promocion_nombre": self.promocion_nombre,
-        }
 
 
 class VentaPago(db.Model):
@@ -552,24 +272,6 @@ class VentaPago(db.Model):
     marca_tarjeta = db.Column(db.String(20))  # Visa | Mastercard | American Express | Diners Club
     nro_operacion = db.Column(db.String(30), index=True)
 
-    venta = relationship("Venta", back_populates="pagos")
-
-    def to_dict(self):
-        def num(v):
-            return float(v) if v is not None else None
-
-        return {
-            "id": self.id,
-            "metodo": self.metodo,
-            "monto": float(self.monto),
-            "monto_recibido": num(self.monto_recibido),
-            "vuelto": num(self.vuelto),
-            "proveedor": self.proveedor,
-            "tipo_tarjeta": self.tipo_tarjeta,
-            "marca_tarjeta": self.marca_tarjeta,
-            "nro_operacion": self.nro_operacion,
-        }
-
 
 class MovimientoCaja(db.Model):
     """Retiro parcial de efectivo (sangría) autorizado por un supervisor."""
@@ -577,28 +279,13 @@ class MovimientoCaja(db.Model):
     __tablename__ = "movimiento_caja"
     id = db.Column(db.Integer, primary_key=True)
     caja_id = db.Column(db.Integer, ForeignKey("caja.id", ondelete="CASCADE"), nullable=False, index=True)
-    tipo = db.Column(db.String(10), nullable=False, default="retiro")  # retiro
+    tipo = db.Column(db.String(10), nullable=False)  # retiro
     monto = db.Column(db.Numeric(10, 2), nullable=False)
     motivo = db.Column(db.String(240))
     usuario_id = db.Column(db.Integer, ForeignKey("usuario.id", ondelete="SET NULL"))
     supervisor_id = db.Column(db.Integer, ForeignKey("usuario.id", ondelete="SET NULL"))
     autorizacion_id = db.Column(db.Integer)
-    fecha = db.Column(db.DateTime(timezone=True), nullable=False, default=ahora)
-
-    caja = relationship("Caja", back_populates="movimientos")
-    usuario = relationship("Usuario", foreign_keys=[usuario_id])
-    supervisor = relationship("Usuario", foreign_keys=[supervisor_id])
-
-    def to_dict(self):
-        return {
-            "id": self.id,
-            "tipo": self.tipo,
-            "monto": float(self.monto),
-            "motivo": self.motivo,
-            "usuario_nombre": self.usuario.nombre_completo if self.usuario else None,
-            "supervisor_nombre": self.supervisor.nombre_completo if self.supervisor else None,
-            "fecha": iso(self.fecha),
-        }
+    fecha = db.Column(db.DateTime(timezone=True), nullable=False)
 
 
 class Autorizacion(db.Model):
@@ -621,30 +308,9 @@ class Autorizacion(db.Model):
     detalle = db.Column(db.String(240))  # p. ej. producto retirado del carrito
     resultado = db.Column(db.String(20), nullable=False)  # aprobada | pin_invalido | bloqueado | rechazada
     token_hash = db.Column(db.String(64), index=True)
-    usada = db.Column(db.Boolean, nullable=False, default=False)
+    usada = db.Column(db.Boolean, nullable=False)
     expira_en = db.Column(db.DateTime(timezone=True))
-    fecha = db.Column(db.DateTime(timezone=True), nullable=False, default=ahora, index=True)
-
-    solicitante = relationship("Usuario", foreign_keys=[solicitante_id])
-    supervisor = relationship("Usuario", foreign_keys=[supervisor_id])
-    venta = relationship("Venta")
-
-    def to_dict(self):
-        return {
-            "id": self.id,
-            "accion": self.accion,
-            "solicitante_nombre": self.solicitante.nombre_completo if self.solicitante else None,
-            "supervisor_nombre": self.supervisor.nombre_completo if self.supervisor else None,
-            "caja_id": self.caja_id,
-            "venta_codigo": self.venta.codigo if self.venta else None,
-            "monto": float(self.monto) if self.monto is not None else None,
-            "motivo": self.motivo,
-            "comentario": self.comentario,
-            "detalle": self.detalle,
-            "resultado": self.resultado,
-            "usada": self.usada,
-            "fecha": iso(self.fecha),
-        }
+    fecha = db.Column(db.DateTime(timezone=True), nullable=False, index=True)
 
 
 class Devolucion(db.Model):
@@ -664,7 +330,7 @@ class Devolucion(db.Model):
     caja_id = db.Column(db.Integer, ForeignKey("caja.id", ondelete="SET NULL"), index=True)
     usuario_id = db.Column(db.Integer, ForeignKey("usuario.id", ondelete="RESTRICT"), nullable=False)
     autorizada_por_id = db.Column(db.Integer, ForeignKey("usuario.id", ondelete="SET NULL"))
-    fecha = db.Column(db.DateTime(timezone=True), nullable=False, default=ahora, index=True)
+    fecha = db.Column(db.DateTime(timezone=True), nullable=False, index=True)
     motivo = db.Column(db.String(240), nullable=False)
     cod_motivo = db.Column(db.String(2), nullable=False)  # Catálogo 09 SUNAT: 06 total, 07 por ítem
     total = db.Column(db.Numeric(10, 2), nullable=False)
@@ -677,45 +343,9 @@ class Devolucion(db.Model):
     comprobante_pdf = db.Column(db.String(300))
     comprobante_xml = db.Column(db.String(300))
     comprobante_cdr = db.Column(db.String(300))
-    estado_sunat = db.Column(db.String(15), nullable=False, default="pendiente")
+    estado_sunat = db.Column(db.String(15), nullable=False)
     sunat_mensaje = db.Column(db.String(300))
-    sunat_intentos = db.Column(db.Integer, nullable=False, default=0)
-
-    venta = relationship("Venta", back_populates="devoluciones")
-    caja = relationship("Caja", back_populates="devoluciones")
-    usuario = relationship("Usuario", foreign_keys=[usuario_id])
-    autorizada_por = relationship("Usuario", foreign_keys=[autorizada_por_id])
-    detalles = relationship(
-        "DevolucionDetalle",
-        back_populates="devolucion",
-        cascade="all, delete-orphan",
-        order_by="DevolucionDetalle.id",
-        lazy="selectin",
-    )
-
-    def to_dict(self):
-        return {
-            "id": self.id,
-            "codigo": self.codigo,
-            "venta_id": self.venta_id,
-            "venta_codigo": self.venta.codigo if self.venta else None,
-            "caja_codigo": self.caja.codigo if self.caja else None,
-            "usuario_nombre": self.usuario.nombre_completo if self.usuario else None,
-            "autorizada_por": self.autorizada_por.nombre_completo if self.autorizada_por else None,
-            "fecha": iso(self.fecha),
-            "motivo": self.motivo,
-            "cod_motivo": self.cod_motivo,
-            "total": float(self.total),
-            "metodo_reembolso": self.metodo_reembolso,
-            "nro_operacion": self.nro_operacion,
-            "nota_credito": f"{self.comprobante_serie}-{self.comprobante_numero}" if self.comprobante_serie else None,
-            "estado_sunat": self.estado_sunat,
-            "sunat_mensaje": self.sunat_mensaje,
-            "tiene_pdf": bool(self.comprobante_pdf),
-            "tiene_xml": bool(self.comprobante_xml),
-            "tiene_cdr": bool(self.comprobante_cdr),
-            "detalles": [d.to_dict() for d in self.detalles],
-        }
+    sunat_intentos = db.Column(db.Integer, nullable=False)
 
 
 class DevolucionDetalle(db.Model):
@@ -732,22 +362,7 @@ class DevolucionDetalle(db.Model):
     cantidad = db.Column(db.Integer, nullable=False)
     monto = db.Column(db.Numeric(10, 2), nullable=False)  # importe devuelto (con IGV, neto de descuentos)
     # False: el producto vuelve con falla y va a servicio técnico o merma, no al stock vendible
-    reingresa_stock = db.Column(db.Boolean, nullable=False, default=True)
-
-    devolucion = relationship("Devolucion", back_populates="detalles")
-    venta_detalle = relationship("VentaDetalle", back_populates="devueltos")
-
-    def to_dict(self):
-        vd = self.venta_detalle
-        return {
-            "id": self.id,
-            "venta_detalle_id": self.venta_detalle_id,
-            "producto_nombre": vd.producto.nombre if vd and vd.producto else None,
-            "producto_sku": vd.producto.sku if vd and vd.producto else None,
-            "cantidad": self.cantidad,
-            "monto": float(self.monto),
-            "reingresa_stock": self.reingresa_stock,
-        }
+    reingresa_stock = db.Column(db.Boolean, nullable=False)
 
 
 # Alias para el código que aún habla de "Categoria"

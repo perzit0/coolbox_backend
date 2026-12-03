@@ -91,6 +91,15 @@ INDICES_UNICOS = [
     ("uq_categoria_codigo", "categoria", "codigo"),
 ]
 
+# Índices de búsqueda (v7.0): columnas por las que filtran y ordenan los listados de los
+# procedimientos (historial de ventas, control de cajas). En una base nueva los crea
+# create_all (index=True en el modelo); en una base existente se agregan aquí.
+INDICES = [
+    ("ix_venta_fecha", "venta", "fecha"),
+    ("ix_venta_usuario_id", "venta", "usuario_id"),
+    ("ix_caja_fecha_apertura", "caja", "fecha_apertura"),
+]
+
 
 def aplicar_migraciones_ligeras():
     dialecto = db.engine.dialect.name
@@ -118,15 +127,21 @@ def aplicar_migraciones_ligeras():
             with db.engine.begin() as conn:
                 conn.execute(text(f"CREATE UNIQUE INDEX IF NOT EXISTS {nombre} ON {tabla} ({columna})"))
 
+    for nombre, tabla, columna in INDICES:
+        if tabla in tablas:
+            with db.engine.begin() as conn:
+                conn.execute(text(f"CREATE INDEX IF NOT EXISTS {nombre} ON {tabla} ({columna})"))
+
 
 ARCHIVO_PROCEDIMIENTOS = Path(__file__).resolve().parents[2] / "db" / "procedimientos.sql"
 
 
 def instalar_procedimientos():
-    """Crea los procedimientos almacenados, triggers y RLS de db/procedimientos.sql.
+    """Crea los procedimientos almacenados, funciones, triggers y RLS de db/procedimientos.sql.
 
     El archivo se ejecuta completo en una sola transacción: si algo falla, quedan los
-    procedimientos anteriores. SQLite (pruebas locales) no tiene procedimientos.
+    procedimientos anteriores. Desde v7.0 todo el acceso a datos de negocio usa estos
+    objetos: el sistema requiere PostgreSQL (Supabase).
     """
     if db.engine.dialect.name != "postgresql":
         return False

@@ -33,7 +33,6 @@ import requests
 from flask import current_app
 
 from . import procedimientos as sp
-from .tiempo import a_local
 
 log = logging.getLogger("coolbox.archivos")
 
@@ -59,13 +58,14 @@ def huella(contenido):
     return hashlib.sha256(contenido).hexdigest()
 
 
-def ruta_relativa(tipo, fecha, serie, numero, formato, respaldo):
+def ruta_relativa(tipo, fecha_local, serie, numero, formato, respaldo):
     """<tipo>/<AAAA>/<MM>/<DD>/<serie-numero>/<serie-numero>[-CDR].<ext> con la fecha local de
-    emisión: cada comprobante tiene su propia carpeta con su PDF, XML y CDR juntos."""
-    local = a_local(fecha)
+    emisión (AAAA-MM-DD, la calcula la base de datos): cada comprobante tiene su propia
+    carpeta con su PDF, XML y CDR juntos."""
+    anio, mes, dia = str(fecha_local)[:10].split("-")
     nombre = re.sub(r"[^A-Za-z0-9_-]", "", f"{serie}-{numero}") or re.sub(r"[^A-Za-z0-9_-]", "", respaldo or "doc")
     sufijo = "-CDR" if formato == "cdr" else ""
-    return f"{CARPETAS[tipo]}/{local:%Y}/{local:%m}/{local:%d}/{nombre}/{nombre}{sufijo}.{EXTENSION[formato]}"
+    return f"{CARPETAS[tipo]}/{anio}/{mes}/{dia}/{nombre}/{nombre}{sufijo}.{EXTENSION[formato]}"
 
 
 def _dentro(path):

@@ -80,16 +80,14 @@ FORMATO_POR_EXT = {"pdf": "pdf", "xml": "xml", "zip": "cdr"}
 
 def _documento_de(ruta, serie, numero, formato):
     """Comprobante aceptado cuya ruta esperada para ese formato es exactamente `ruta`."""
-    from .comprobantes import _documentos  # import diferido: evita el ciclo entre blueprints
+    from .comprobantes import documentos  # import diferido: evita el ciclo entre blueprints
 
-    for doc, documento in _documentos():
-        if doc.comprobante_serie != serie or str(doc.comprobante_numero or "").lstrip("0") != numero.lstrip("0"):
-            continue
+    for doc in documentos(serie, numero):  # la base de datos filtra por serie y número
         esperada = archivos.ruta_relativa(
-            documento, doc.fecha, doc.comprobante_serie, doc.comprobante_numero, formato, doc.codigo
+            doc.documento, doc.fecha_local, doc.comprobante_serie, doc.comprobante_numero, formato, doc.codigo
         )
         if esperada == ruta:
-            return doc, documento
+            return doc, doc.documento
     return None, None
 
 
@@ -168,5 +166,6 @@ def devolver():
         raise ApiError("no_corresponde", "El contenido no corresponde a ese comprobante.", 422)
     archivos.guardar(ruta, contenido, formato, sunat_svc._meta(doc, documento))
     setattr(doc, columna, ruta)
+    sunat_svc.guardar(doc)
     db.session.commit()
     return jsonify(ok=True, accion="importado")

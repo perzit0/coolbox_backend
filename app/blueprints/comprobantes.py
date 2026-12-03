@@ -8,20 +8,21 @@ POST /api/comprobantes/sincronizar                 completa la carpeta y la nube
 
 Copia local en la PC: agente scripts/respaldo_local (ver blueprints/respaldo.py).
 
-Lo que se muestra sale del índice comprobante_archivo (procedimientos sp_comprobantes_*);
-los archivos se leen de la carpeta local, no de la API de facturación.
+Lo que se muestra sale del índice comprobante_archivo (funciones sp_comprobantes_*); los
+comprobantes aceptados y los archivos huérfanos también los entrega la base de datos
+(sp_documentos_aceptados, sp_archivos_huerfanos). Los archivos se leen de la carpeta
+local, no de la API de facturación.
 """
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import date
+from types import SimpleNamespace
 
 from flask import Blueprint, current_app, jsonify, request, send_file
 from flask_jwt_extended import jwt_required
 
 from ..errors import ApiError
 from ..extensions import db
-from ..models import Devolucion, Venta
-from ..models_archivos import TIPOS, ComprobanteArchivo
-from ..models_tienda import PedidoComprobante, PedidoDevolucion
+from ..models_archivos import TIPOS
 from ..services import archivos
 from ..services import procedimientos as sp
 from ..services import sunat as sunat_svc
@@ -152,40 +153,21 @@ def verificar(archivo_id):
     return jsonify(archivo=fila["ruta"].rsplit("/", 1)[-1], **archivos.verificar(fila["ruta"]))
 
 
-def _rutas_en_uso():
-    """Rutas que algún comprobante (en cualquier estado) tiene registradas."""
-    en_uso = set()
-    for clase in (Venta, Devolucion, PedidoDevolucion, PedidoComprobante):
-        for columna, _ in sunat_svc.FORMATOS.values():
-            campo = getattr(clase, columna)
-            en_uso.update(r for (r,) in db.session.query(campo).filter(campo.isnot(None)).all())
-    return en_uso
-
-
 def _quitar_huerfanos():
     """Archivos del índice que ya ningún comprobante usa (p. ej. la copia suelta que quedó
-    cuando un comprobante se volvió a descargar en su carpeta nueva). Se respetan los
-    guardados en los últimos 15 minutos por si hay una emisión en curso."""
-    en_uso = _rutas_en_uso()
-    limite = datetime.now(timezone.utc) - timedelta(minutes=15)
-    quitados = 0
-    for (ruta,) in db.session.query(ComprobanteArchivo.ruta).filter(ComprobanteArchivo.fecha_guardado < limite).all():
-        if ruta not in en_uso:
-            archivos.borrar(ruta)
-            quitados += 1
+    cuando un comprobante se volvió a descargar en su carpeta nueva). La base de datos los
+    elige (sp_archivos_huerfanos) respetando los guardados en los últimos 15 minutos por si
+    hay una emisión en curso; aquí se borran de la carpeta, de la nube y del índice."""
+    rutas = sp.columna("sp_archivos_huerfanos", "ruta", 15)
+    for ruta in rutas:
+        archivos.borrar(ruta)
     db.session.commit()
-    return quitados
+    return len(rutas)
 
 
-def _documentos():
-    """Comprobantes aceptados por la SUNAT con su tipo de documento."""
-    for venta in Venta.query.filter(Venta.estado_sunat == "aceptado").all():
-        yield venta, venta.tipo_comprobante or sunat_svc.tipo_para(venta.cliente_documento)
-    for clase in (Devolucion, PedidoDevolucion):
-        for doc in clase.query.filter(clase.estado_sunat == "aceptado").all():
-            yield doc, "nota_credito"
-    for doc in PedidoComprobante.query.filter(PedidoComprobante.estado_sunat == "aceptado").all():
-        yield doc, doc.tipo
+def documentos(serie=None, numero=None):
+    """Comprobantes aceptados por la SUNAT (con su tipo de documento en doc.documento)."""
+    return [SimpleNamespace(**d) for d in sp.columna("sp_documentos_aceptados", "documento", serie, numero, sp.cfg())]
 
 
 @bp.post("/comprobantes/sincronizar")
@@ -201,7 +183,8 @@ def sincronizar():
         "revisados": 0, "reorganizados": 0, "desde_nube": 0, "recuperados": 0,
         "subidos": 0, "pendientes": 0, "corregidos": 0, "sin_archivos": [], "huerfanos": 0,
     }
-    for doc, documento in _documentos():
+    for doc in documentos():
+        documento = doc.documento
         if resultado["recuperados"] + resultado["reorganizados"] >= LIMITE_SINCRONIZACION:
             resultado["pendientes"] += 1
             continue
@@ -215,14 +198,15 @@ def sincronizar():
                 if getattr(doc, columna):
                     archivos.borrar(getattr(doc, columna))
                     setattr(doc, columna, None)
+            sunat_svc.guardar(doc)
             db.session.commit()
             resultado["corregidos"] += 1
         meta = sunat_svc._meta(doc, documento)
-        faltan = False
+        faltan = cambiado = False
         for formato, (columna, obligatorio) in sunat_svc.FORMATOS.items():
             ruta = getattr(doc, columna)
             esperada = archivos.ruta_relativa(
-                documento, doc.fecha, doc.comprobante_serie, doc.comprobante_numero, formato, doc.codigo
+                documento, doc.fecha_local, doc.comprobante_serie, doc.comprobante_numero, formato, doc.codigo
             )
             if ruta and ruta != esperada and sp.fila("sp_archivo_obtener", ruta):
                 # Estructura anterior (archivos sueltos en el día): pasa a su carpeta propia
@@ -231,6 +215,7 @@ def sincronizar():
                     archivos.guardar(esperada, actual.read_bytes(), formato, meta)
                     archivos.borrar(ruta)
                     setattr(doc, columna, esperada)
+                    cambiado = True
                     resultado["reorganizados"] += 1
                     continue
             if ruta and sp.fila("sp_archivo_obtener", ruta):
@@ -244,13 +229,16 @@ def sincronizar():
             local = archivos.resolver(ruta)
             if local:  # ruta antigua: se mueve a <tipo>/<AAAA>/<MM>/<DD>/ y se registra
                 nueva = archivos.ruta_relativa(
-                    documento, doc.fecha, doc.comprobante_serie, doc.comprobante_numero, formato, doc.codigo
+                    documento, doc.fecha_local, doc.comprobante_serie, doc.comprobante_numero, formato, doc.codigo
                 )
                 archivos.guardar(nueva, local.read_bytes(), formato, meta)
                 setattr(doc, columna, nueva)
+                cambiado = True
                 resultado["reorganizados"] += 1
             elif obligatorio or ruta:
                 faltan = True
+        if cambiado:  # nuevas rutas de los archivos del comprobante
+            sunat_svc.guardar(doc)
         db.session.commit()
         if faltan:
             if sunat_svc._recuperar(doc, documento):

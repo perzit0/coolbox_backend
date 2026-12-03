@@ -15,13 +15,17 @@ si se perdió, se recupera de la nube y, como último recurso, se vuelve a desca
 Si un paso falla, el id del documento en la API se conserva y el reintento continúa desde ese
 punto, sin crear un documento duplicado (los correlativos de la SUNAT no se pueden reutilizar).
 
-Venta y Devolucion comparten los nombres de columnas del comprobante (comprobante_serie,
-comprobante_api_id, estado_sunat...), por eso el mismo flujo sirve para los dos.
+Los datos del documento (cliente, líneas con su precio con IGV, documento que modifica)
+los entrega la base de datos (sp_documento_datos) y el resultado se guarda con
+sp_documento_guardar. Venta, devolución y comprobantes de pedidos comparten los nombres
+de columnas (comprobante_serie, comprobante_api_id, estado_sunat...), por eso el mismo
+flujo sirve para todos.
 """
 
 import logging
 import time
 from decimal import ROUND_HALF_UP, Decimal
+from types import SimpleNamespace
 
 import requests
 from flask import current_app, send_file
@@ -29,7 +33,7 @@ from flask import current_app, send_file
 from ..errors import ApiError
 from ..extensions import db
 from . import archivos
-from .tiempo import a_local
+from . import procedimientos as sp
 
 log = logging.getLogger("coolbox.sunat")
 
@@ -47,11 +51,6 @@ DOCUMENTOS = {
 
 class SunatError(Exception):
     pass
-
-
-def tipo_para(documento):
-    """RUC (11 dígitos) -> factura; DNI (8) o CE (9) -> boleta."""
-    return "factura" if len(documento or "") == 11 else "boleta"
 
 
 def _cfg(clave, defecto=""):
@@ -101,12 +100,6 @@ def _login():
     return {"Authorization": f"Bearer {token}", "Accept": "application/json"}
 
 
-def _tipo_doc_cliente(doc):
-    """Catálogo SUNAT 06: 6 RUC, 1 DNI, 4 carnet de extranjería."""
-    doc = doc or ""
-    return "6" if len(doc) == 11 else ("1" if len(doc) == 8 else "4")
-
-
 def _tasa_igv():
     return Decimal(str(_cfg("IGV_RATE", 0.18)))
 
@@ -116,41 +109,26 @@ def _valor_unitario(precio_con_igv):
     return float((Decimal(precio_con_igv) / (1 + _tasa_igv())).quantize(DECIMALES_VALOR, rounding=ROUND_HALF_UP))
 
 
-def factor_descuento(venta):
-    """Proporción que reparte el descuento global de la venta entre sus líneas.
-
-    Las líneas guardan su subtotal neto de promociones; el descuento global (con PIN)
-    se aplica sobre el total. Para que el comprobante cuadre con lo cobrado, cada
-    línea se multiplica por total / suma de subtotales.
-    """
-    suma = sum((Decimal(str(d.subtotal)) for d in venta.detalles), Decimal("0"))
-    return (Decimal(str(venta.total)) / suma) if suma else Decimal("1")
-
-
-def _detalle(producto, producto_id, cantidad, precio_con_igv):
+def _detalle(linea):
+    """Línea del comprobante. La base de datos ya calculó el precio por unidad con IGV
+    (con el descuento global o el cupón repartido entre las líneas)."""
     return {
-        "codigo": producto.sku if producto else str(producto_id),
-        "descripcion": producto.nombre if producto else "Producto",
+        "codigo": linea["codigo"],
+        "descripcion": linea["descripcion"],
         "unidad": "NIU",
-        "cantidad": cantidad,
-        "mto_valor_unitario": _valor_unitario(precio_con_igv),
+        "cantidad": linea["cantidad"],
+        "mto_valor_unitario": _valor_unitario(linea["precio"]),
         "porcentaje_igv": float(_tasa_igv() * 100),
         "tip_afe_igv": "10",  # gravado, operación onerosa
     }
 
 
-
-
-def _cliente(venta):
+def _cliente(doc):
     """Política de COOLBOX: todo comprobante identifica al cliente con su DNI, CE o RUC."""
-    doc = (venta.cliente_documento or "").strip()
-    if doc:
-        cliente = {"tipo_documento": _tipo_doc_cliente(doc), "numero_documento": doc, "razon_social": venta.cliente_nombre}
-        if getattr(venta, "cliente_direccion", None):  # dirección fiscal verificada en la SUNAT
-            cliente["direccion"] = venta.cliente_direccion[:240]
-        if getattr(venta, "cliente_ubigeo", None):
-            cliente["ubigeo"] = venta.cliente_ubigeo
-        return cliente
+    if doc.cliente:
+        # Mismo orden de campos que espera la API (el JSON de la base de datos los reordena).
+        orden = ("tipo_documento", "numero_documento", "razon_social", "direccion", "ubigeo")
+        return {k: doc.cliente[k] for k in orden if k in doc.cliente}
     raise ApiError(
         "documento_requerido",
         "Esta venta no tiene DNI ni RUC del cliente: no se puede emitir el comprobante.",
@@ -158,138 +136,59 @@ def _cliente(venta):
     )
 
 
-def _cuerpo_comun(serie, fecha):
+def _cuerpo_comun(serie, doc):
     return {
         "company_id": _cfg("SUNAT_COMPANY_ID", 1),
         "branch_id": _cfg("SUNAT_BRANCH_ID", 1),
         "serie": serie,
         # La fecha de emisión es la del día en Perú (la BD guarda UTC: a las 8 p. m. ya es "mañana" en UTC)
-        "fecha_emision": a_local(fecha).strftime("%Y-%m-%d"),
+        "fecha_emision": doc.fecha_local,
         "moneda": "PEN",
         "forma_pago_tipo": "Contado",
         "usuario_creacion": _cfg("SUNAT_API_EMAIL"),
     }
 
 
-def _cuerpo_comprobante(venta):
+def _cuerpo_comprobante(doc):
     """Boleta o factura de una venta."""
-    tipo = venta.tipo_comprobante
-    factor = factor_descuento(venta)
-    cuerpo = _cuerpo_comun(_cfg("SUNAT_SERIE_FACTURA" if tipo == "factura" else "SUNAT_SERIE_BOLETA"), venta.fecha)
+    cuerpo = _cuerpo_comun(_cfg("SUNAT_SERIE_FACTURA" if doc.documento == "factura" else "SUNAT_SERIE_BOLETA"), doc)
     cuerpo.update(
         {
             "tipo_operacion": "0101",
             "metodo_envio": "individual",
-            "client": _cliente(venta),
-            "detalles": [
-                _detalle(d.producto, d.producto_id, d.cantidad, Decimal(str(d.subtotal)) / d.cantidad * factor)
-                for d in venta.detalles
-            ],
+            "client": _cliente(doc),
+            "detalles": [_detalle(linea) for linea in doc.detalles],
         }
     )
     return cuerpo
 
 
-def _cuerpo_nota(devolucion):
-    """Nota de crédito que modifica la boleta o factura de la venta."""
-    venta = devolucion.venta
-    es_factura = venta.tipo_comprobante == "factura"
-    cuerpo = _cuerpo_comun(_cfg("SUNAT_SERIE_NC_FACTURA" if es_factura else "SUNAT_SERIE_NC_BOLETA"), devolucion.fecha)
+def _cuerpo_nota(doc, serie):
+    """Nota de crédito: modifica la boleta o factura (devolución en caja, anulación o
+    devolución de un pedido online)."""
+    cuerpo = _cuerpo_comun(serie, doc)
     cuerpo.update(
         {
-            "tipo_doc_afectado": "01" if es_factura else "03",
-            "num_doc_afectado": f"{venta.comprobante_serie}-{venta.comprobante_numero}",
-            "cod_motivo": devolucion.cod_motivo,
-            "des_motivo": devolucion.motivo[:250],
-            "client": _cliente(venta),
-            "detalles": [
-                _detalle(
-                    d.venta_detalle.producto,
-                    d.venta_detalle.producto_id,
-                    d.cantidad,
-                    Decimal(str(d.monto)) / d.cantidad,
-                )
-                for d in devolucion.detalles
-            ],
+            "tipo_doc_afectado": doc.doc_afectado["tipo"],
+            "num_doc_afectado": doc.doc_afectado["numero"],
+            "cod_motivo": doc.cod_motivo,
+            "des_motivo": doc.des_motivo,
+            "client": _cliente(doc),
+            "detalles": [_detalle(linea) for linea in doc.detalles],
         }
     )
     return cuerpo
 
 
-# Documentos del comprador en la tienda online -> catálogo 06 de SUNAT
-_DOC_TIENDA = {"DNI": "1", "CE": "4", "PASAPORTE": "7"}
-
-
-def _cliente_pedido(pedido):
-    return {
-        "tipo_documento": _DOC_TIENDA.get(pedido.tipo_documento, "1"),
-        "numero_documento": pedido.nro_documento,
-        "razon_social": f"{pedido.nombres} {pedido.apellidos}"[:180],
-    }
-
-
-def _detalles_pedido(pedido):
-    factor = factor_descuento(pedido)  # reparte el cupón entre las líneas
-    return [
-        _detalle(d.producto, d.producto_id, d.cantidad, Decimal(str(d.subtotal)) / d.cantidad * factor)
-        for d in pedido.detalles
-    ]
-
-
-def _cuerpo_boleta_pedido(comprobante):
+def _cuerpo_boleta_pedido(doc):
     """Boleta de un pedido online (la tienda online solo pide DNI, CE o pasaporte)."""
-    pedido = comprobante.pedido
-    cuerpo = _cuerpo_comun(_cfg("SUNAT_SERIE_BOLETA"), comprobante.fecha)
+    cuerpo = _cuerpo_comun(_cfg("SUNAT_SERIE_BOLETA"), doc)
     cuerpo.update(
         {
             "tipo_operacion": "0101",
             "metodo_envio": "individual",
-            "client": _cliente_pedido(pedido),
-            "detalles": _detalles_pedido(pedido),
-        }
-    )
-    return cuerpo
-
-
-def _cuerpo_nota_pedido(nota):
-    """Nota de crédito por anulación de un pedido pagado que no se entregó (motivo 01)."""
-    pedido = nota.pedido
-    boleta = pedido.comprobante("boleta")
-    cuerpo = _cuerpo_comun(_cfg("SUNAT_SERIE_NC_BOLETA"), nota.fecha)
-    cuerpo.update(
-        {
-            "tipo_doc_afectado": "03",
-            "num_doc_afectado": f"{boleta.comprobante_serie}-{boleta.comprobante_numero}",
-            "cod_motivo": "01",
-            "des_motivo": (nota.motivo or "Anulación del pedido")[:250],
-            "client": _cliente_pedido(pedido),
-            "detalles": _detalles_pedido(pedido),
-        }
-    )
-    return cuerpo
-
-
-def _cuerpo_nota_devolucion_pedido(devolucion):
-    """Nota de crédito por la devolución de productos de un pedido ya entregado (06 total, 07 por ítem)."""
-    pedido = devolucion.pedido
-    boleta = pedido.comprobante("boleta")
-    cuerpo = _cuerpo_comun(_cfg("SUNAT_SERIE_NC_BOLETA"), devolucion.fecha)
-    cuerpo.update(
-        {
-            "tipo_doc_afectado": "03",
-            "num_doc_afectado": f"{boleta.comprobante_serie}-{boleta.comprobante_numero}",
-            "cod_motivo": devolucion.cod_motivo,
-            "des_motivo": devolucion.motivo[:250],
-            "client": _cliente_pedido(pedido),
-            "detalles": [
-                _detalle(
-                    d.pedido_detalle.producto,
-                    d.pedido_detalle.producto_id,
-                    d.cantidad,
-                    Decimal(str(d.monto)) / d.cantidad,
-                )
-                for d in devolucion.detalles
-            ],
+            "client": _cliente(doc),
+            "detalles": [_detalle(linea) for linea in doc.detalles],
         }
     )
     return cuerpo
@@ -332,27 +231,14 @@ FORMATOS = {"pdf": ("comprobante_pdf", True), "xml": ("comprobante_xml", True), 
 
 
 def _meta(doc, documento):
-    """Datos del índice del gestor documental: cliente y venta/pedido de origen."""
-    clase = type(doc).__name__
-    if clase == "Venta":
-        doc_cli, nombre, origen, codigo = doc.cliente_documento, doc.cliente_nombre, "venta", doc.codigo
-    elif clase == "Devolucion":
-        venta = doc.venta
-        doc_cli, nombre, origen, codigo = venta.cliente_documento, venta.cliente_nombre, "devolucion", doc.codigo
-    else:  # PedidoComprobante o PedidoDevolucion
-        pedido = doc.pedido
-        doc_cli, nombre = pedido.nro_documento, f"{pedido.nombres} {pedido.apellidos}"
-        origen = "pedido" if clase == "PedidoComprobante" else "pedido_devolucion"
-        codigo = pedido.codigo if clase == "PedidoComprobante" else doc.codigo
+    """Datos del índice del gestor documental: cliente y venta/pedido de origen (los arma la
+    base de datos en doc.meta) más la serie y el número ya asignados."""
     return {
         "tipo": documento,
         "serie": doc.comprobante_serie,
         "numero": doc.comprobante_numero,
-        "fecha_emision": a_local(doc.fecha).date().isoformat(),
-        "cliente_documento": doc_cli,
-        "cliente_nombre": (nombre or "")[:200],
-        "origen": origen,
-        "origen_codigo": codigo,
+        "fecha_emision": doc.fecha_local,
+        **doc.meta,
     }
 
 
@@ -404,7 +290,7 @@ def _guardar(doc, documento, ruta, headers):
             log.warning("%s %s: CDR vacía o demasiado grande, se omite", documento, doc.codigo)
             continue
         rel = archivos.ruta_relativa(
-            documento, doc.fecha, doc.comprobante_serie, doc.comprobante_numero, formato, doc.codigo
+            documento, doc.fecha_local, doc.comprobante_serie, doc.comprobante_numero, formato, doc.codigo
         )
         archivos.guardar(rel, resp.content, formato, meta)
         setattr(doc, columna, rel)
@@ -467,36 +353,46 @@ MENSAJE_NO_APLICA = (
     "identificar al cliente, así que queda solo como comprobante interno."
 )
 
-
-def no_emitible(venta):
-    """Ventas antiguas sin documento: no se emiten a la SUNAT."""
-    return not (venta.cliente_documento or "").strip()
-
-
-def emitir(venta):
-    """Boleta o factura de una venta."""
-    venta.tipo_comprobante = venta.tipo_comprobante or tipo_para(venta.cliente_documento)
-    if no_emitible(venta):
-        # No se envía a la API: deja de figurar como pendiente y ya no se reintenta.
-        venta.estado_sunat, venta.sunat_mensaje = "no_aplica", MENSAJE_NO_APLICA
-        return venta
-    return _emitir(venta, venta.tipo_comprobante, lambda: _cuerpo_comprobante(venta))
+# ------------------------------------------------------------------ datos del documento
+# Columnas del comprobante que se guardan después de emitir o de recuperar archivos.
+CAMPOS = (
+    "tipo_comprobante", "comprobante_api_id", "comprobante_serie", "comprobante_numero", "comprobante_pdf",
+    "comprobante_xml", "comprobante_cdr", "estado_sunat", "sunat_mensaje", "sunat_intentos",
+)
 
 
-def emitir_nota_credito(devolucion):
-    """Nota de crédito de una devolución."""
-    return _emitir(devolucion, "nota_credito", lambda: _cuerpo_nota(devolucion))
+def cargar(clase, documento_id):
+    """Documento listo para emitir: venta, devolucion, pedido_comprobante o pedido_devolucion.
+    Sus datos (cliente, líneas, documento que modifica) los arma sp_documento_datos."""
+    fila = sp.fila("sp_documento_datos", clase, documento_id, sp.cfg()) if documento_id else None
+    return SimpleNamespace(**fila["documento"]) if fila else None
 
 
-def emitir_pedido(comprobante):
-    """Boleta o nota de crédito de un pedido online (fila de PedidoComprobante)."""
-    armar = _cuerpo_boleta_pedido if comprobante.tipo == "boleta" else _cuerpo_nota_pedido
-    return _emitir(comprobante, comprobante.tipo, lambda: armar(comprobante))
+def guardar(doc):
+    """Guarda en la base de datos el resultado (sp_documento_guardar). Quien llama hace commit."""
+    datos = {campo: getattr(doc, campo) for campo in CAMPOS if hasattr(doc, campo)}
+    sp.llamar("sp_documento_guardar", doc.clase, doc.id, sp.json_param(datos))
 
 
-def emitir_nota_devolucion_pedido(devolucion):
-    """Nota de crédito de la devolución de un pedido online entregado."""
-    return _emitir(devolucion, "nota_credito", lambda: _cuerpo_nota_devolucion_pedido(devolucion))
+def emitir(doc):
+    """Emite el documento con la API de facturación y guarda el resultado (sin commit):
+    boleta o factura de una venta, o nota de crédito (devolución en caja, pedido cancelado
+    o devolución de un pedido online)."""
+    if doc.clase == "venta":
+        doc.tipo_comprobante = doc.documento
+        if not doc.emitible:
+            # Venta antigua sin documento: no se envía a la API ni se reintenta.
+            doc.estado_sunat, doc.sunat_mensaje = "no_aplica", MENSAJE_NO_APLICA
+        else:
+            _emitir(doc, doc.documento, lambda: _cuerpo_comprobante(doc))
+    elif doc.documento == "boleta":  # boleta de un pedido online
+        _emitir(doc, "boleta", lambda: _cuerpo_boleta_pedido(doc))
+    else:
+        afecta_factura = getattr(doc, "afecta_factura", False)
+        serie = _cfg("SUNAT_SERIE_NC_FACTURA" if afecta_factura else "SUNAT_SERIE_NC_BOLETA")
+        _emitir(doc, "nota_credito", lambda: _cuerpo_nota(doc, serie))
+    guardar(doc)
+    return doc
 
 
 def _recuperar(doc, documento):
@@ -507,6 +403,7 @@ def _recuperar(doc, documento):
     anteriores = {columna: getattr(doc, columna) for columna, _ in FORMATOS.values()}
     try:
         _guardar(doc, documento, DOCUMENTOS[documento][0], _login())
+        guardar(doc)
         db.session.commit()
         log.info("%s %s: archivos recuperados desde la API de facturación", documento, doc.codigo)
     except (requests.RequestException, SunatError, ValueError, OSError) as exc:

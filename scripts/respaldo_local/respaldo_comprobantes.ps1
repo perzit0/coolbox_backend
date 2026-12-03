@@ -150,7 +150,7 @@ try {
             $rel = $relativo -replace '\\', '/'
             if ($rel -match '^(boletas|facturas|notas_credito)/\d{4}/\d{2}/\d{2}/([A-Z0-9]{4}-\d+)/\2(-CDR)?\.(pdf|xml|zip)$') {
                 $r = Devolver $rel $completo
-                if ($r -eq 'ok') { $importados++; return }
+                if ($r -eq 'ok') { $importados++; $tiene++; $bytes += [int64]$_.Length; return }   # ya registrado: tambien es parte de la copia
                 if ($r -eq 'error') { return }   # sin conexion: se deja donde esta
             }
             $nuevo = Join-Path $papelera $relativo

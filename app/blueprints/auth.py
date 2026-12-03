@@ -14,19 +14,25 @@ Flujo:
        verdad para las validaciones de permisos.
     3. POST /api/auth/cambiar-password -> cambio de contraseña propio
        (obligatorio la primera vez y disponible siempre desde "Mi cuenta").
+
+Reparto: Python verifica el hash de la contraseña y firma el JWT; la base de datos cuenta
+los intentos, bloquea la cuenta y valida usuario, rol y permisos en CADA petición
+(sp_login_registrar y sp_sesion).
 """
 
-import hashlib
-from datetime import timezone
-
-from flask import Blueprint, current_app, jsonify, request
+from flask import Blueprint, current_app, g, jsonify, request
 from flask_jwt_extended import create_access_token, get_jwt, get_jwt_identity, jwt_required
 
 from ..errors import ApiError
 from ..extensions import db, limiter
-from ..models import Rol, Usuario, ahora
+from ..services import procedimientos as sp
 from ..services.despertar import despertar as despertar_facturacion
-from ..services.seguridad import duracion_bloqueo, max_intentos, minutos_bloqueo, validar_password
+from ..services.seguridad import (
+    hash_secreto,
+    validar_password,
+    validar_pin_nuevo,
+    verificar_secreto,
+)
 
 # Hash de relleno: un correo inexistente tarda lo mismo que uno real (no revela qué correos existen).
 _HASH_RELLENO = None
@@ -34,35 +40,24 @@ _HASH_RELLENO = None
 
 def _verificar_relleno(password):
     global _HASH_RELLENO
-    from werkzeug.security import check_password_hash, generate_password_hash
-
     if _HASH_RELLENO is None:
-        _HASH_RELLENO = generate_password_hash("relleno-sin-uso")
-    check_password_hash(_HASH_RELLENO, password)
+        _HASH_RELLENO = hash_secreto("relleno-sin-uso")
+    verificar_secreto(_HASH_RELLENO, password)
 
 
 bp = Blueprint("auth", __name__)
 
 
-def _huella_sesion(usuario: Usuario):
-    """Huella corta de la contraseña: si cambia (o la resetea el admin) los tokens anteriores dejan de valer."""
-    return hashlib.sha256(f"{usuario.id}:{usuario.password_hash}".encode()).hexdigest()[:16]
-
-
-def _hacer_token(usuario: Usuario, rol: Rol | None = None):
-    """Construye un JWT. `es_admin` refleja el rol ACTIVO, no los roles del usuario."""
+def _hacer_token(usuario_id, huella, rol=None):
+    """Construye un JWT. `es_admin` refleja el rol ACTIVO, no los roles del usuario.
+    `sv` es la huella de la contraseña (calculada en la base de datos): si cambia, el token
+    deja de valer."""
     additional_claims = {
-        "es_admin": bool(rol and rol.es_admin),
-        "rol_activo_id": rol.id if rol else None,
-        "sv": _huella_sesion(usuario),
+        "es_admin": bool(rol and rol.get("es_admin")),
+        "rol_activo_id": rol["id"] if rol else None,
+        "sv": huella,
     }
-    return create_access_token(identity=str(usuario.id), additional_claims=additional_claims)
-
-
-def _aware(dt):
-    if dt and dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt
+    return create_access_token(identity=str(usuario_id), additional_claims=additional_claims)
 
 
 @bp.post("/auth/login")
@@ -71,78 +66,29 @@ def login():
     """Ingreso único para todo el personal (administradores incluidos)."""
     despertar_facturacion(current_app.config)  # chispa: la API de facturación empieza a arrancar
     data = request.get_json(silent=True) or {}
-    email = (data.get("email") or "").strip().lower()
-    password = data.get("password") or ""
+    email = str(data.get("email") or "").strip().lower()
+    password = str(data.get("password") or "")
     if not email or not password:
         raise ApiError("credenciales_invalidas", "Correo y contraseña son obligatorios.", 400)
 
-    usuario = Usuario.query.filter_by(email=email).first()
-    if not usuario:
+    datos = sp.fila("sp_login_datos", email)
+    if not datos:
         _verificar_relleno(password)
         raise ApiError("credenciales_invalidas", "Correo o contraseña incorrectos.", 401)
 
-    password_ok = usuario.check_password(password)
+    # Python compara el hash; la base de datos aplica estado, bloqueo e intentos.
+    resultado = sp.llamar(
+        "sp_login_registrar", datos["id"], verificar_secreto(datos["password_hash"], password), sp.cfg()
+    )
+    db.session.commit()  # el intento (fallido o no) queda guardado
+    sp.error_diferido(resultado)
 
-    # Cuenta desactivada: no suma intentos y solo se informa si la clave es correcta,
-    # para no revelar a terceros qué correos existen.
-    if usuario.estado != "activo":
-        if not password_ok:
-            raise ApiError("credenciales_invalidas", "Correo o contraseña incorrectos.", 401)
-        raise ApiError("usuario_inactivo", "El usuario está desactivado. Contacte al administrador.", 403)
-
-    bloqueado_hasta = _aware(usuario.bloqueado_hasta)
-    if bloqueado_hasta and bloqueado_hasta > ahora():
-        # Durante el bloqueo no se cuentan más intentos y una clave errada recibe
-        # la misma respuesta genérica que un correo inexistente.
-        if not password_ok:
-            raise ApiError("credenciales_invalidas", "Correo o contraseña incorrectos.", 401)
-        minutos = max(1, int((bloqueado_hasta - ahora()).total_seconds() // 60) + 1)
-        raise ApiError(
-            "cuenta_bloqueada",
-            f"Cuenta bloqueada temporalmente por intentos fallidos. Intente nuevamente en {minutos} min.",
-            423,
-        )
-
-    if not password_ok:
-        usuario.intentos_fallidos = (usuario.intentos_fallidos or 0) + 1
-        restantes = max_intentos() - usuario.intentos_fallidos
-        if restantes <= 0:
-            usuario.bloqueado_hasta = ahora() + duracion_bloqueo()
-            usuario.intentos_fallidos = 0
-            db.session.commit()
-            raise ApiError(
-                "cuenta_bloqueada",
-                f"Demasiados intentos fallidos. La cuenta se bloqueó por {minutos_bloqueo()} minutos.",
-                423,
-            )
-        db.session.commit()
-        # Mismo mensaje que un correo inexistente: no se confirma que la cuenta exista.
-        raise ApiError("credenciales_invalidas", "Correo o contraseña incorrectos.", 401)
-
-    if not usuario.roles:
-        raise ApiError("sin_roles", "Este usuario aún no tiene roles asignados. Contacte al administrador.", 403)
-
-    usuario.intentos_fallidos = 0
-    usuario.bloqueado_hasta = None
-    usuario.ultimo_acceso = ahora()
-    db.session.commit()
-
-    # Un solo rol: se activa automáticamente
-    if len(usuario.roles) == 1:
-        rol = usuario.roles[0]
-        return jsonify(
-            access_token=_hacer_token(usuario, rol),
-            usuario=usuario.to_dict(),
-            rol_activo=rol.to_dict(),
-            requiere_seleccion_rol=False,
-        )
-
-    # Varios roles: token temporal SIN rol activo hasta que elija uno
+    rol = resultado["p_rol"]
     return jsonify(
-        access_token=_hacer_token(usuario, None),
-        usuario=usuario.to_dict(),
-        rol_activo=None,
-        requiere_seleccion_rol=True,
+        access_token=_hacer_token(datos["id"], resultado["p_huella"], rol),
+        usuario=resultado["p_usuario"],
+        rol_activo=rol,
+        requiere_seleccion_rol=rol is None,  # varios roles: debe elegir uno
     )
 
 
@@ -154,15 +100,9 @@ def seleccionar_rol():
     rol_id = data.get("rol_id")
     if not rol_id:
         raise ApiError("rol_requerido", "Debe indicar el rol a activar.", 400)
-
-    usuario = _usuario_actual_o_404()
-    if usuario.estado != "activo":
-        raise ApiError("usuario_inactivo", "El usuario está desactivado. Contacte al administrador.", 403)
-    rol = db.session.get(Rol, int(rol_id))
-    if not rol or rol not in usuario.roles:
-        raise ApiError("rol_no_asignado", "El rol seleccionado no está asignado al usuario.", 403)
-
-    return jsonify(access_token=_hacer_token(usuario, rol), usuario=usuario.to_dict(), rol_activo=rol.to_dict())
+    s = sesion(rol_id=int(rol_id), exigir_activo=True, exigir_rol=True)
+    usuario = s["usuario"]
+    return jsonify(access_token=_hacer_token(usuario["id"], s["huella"], s["rol"]), usuario=usuario, rol_activo=s["rol"])
 
 
 @bp.post("/auth/liberar-rol")
@@ -173,48 +113,41 @@ def liberar_rol():
     Así el rol anterior deja de valer aunque el usuario recargue la página
     en la pantalla de selección.
     """
-    usuario = _usuario_actual_o_404()
-    if usuario.estado != "activo":
-        raise ApiError("usuario_inactivo", "El usuario está desactivado. Contacte al administrador.", 403)
-    return jsonify(access_token=_hacer_token(usuario, None), usuario=usuario.to_dict(), rol_activo=None)
+    s = sesion(rol_id=None, exigir_activo=True)
+    return jsonify(access_token=_hacer_token(s["usuario"]["id"], s["huella"]), usuario=s["usuario"], rol_activo=None)
 
 
 @bp.get("/auth/me")
 @jwt_required()
 def me():
-    """Devuelve el usuario y su rol activo (según el token)."""
-    usuario = _usuario_actual_o_404()
-    if usuario.estado != "activo":
-        raise ApiError("usuario_inactivo", "El usuario está desactivado. Contacte al administrador.", 403)
-    rol_activo = _rol_activo()
-    # Si al usuario le retiraron el rol activo, la sesión vuelve a pedir selección
-    if rol_activo and rol_activo not in usuario.roles:
-        rol_activo = None
-    return jsonify(usuario=usuario.to_dict(), rol_activo=rol_activo.to_dict() if rol_activo else None)
+    """Devuelve el usuario y su rol activo (si al usuario le retiraron ese rol, vuelve null)."""
+    s = sesion(exigir_activo=True)
+    return jsonify(usuario=s["usuario"], rol_activo=s["rol"])
 
 
 @bp.post("/auth/cambiar-password")
 @jwt_required()
 def cambiar_password():
     """Cambio de contraseña propio. Exige la contraseña actual."""
-    usuario = _usuario_actual_o_404()
+    s = sesion()
+    usuario_id = s["usuario"]["id"]
     data = request.get_json(silent=True) or {}
-    actual = data.get("password_actual") or ""
-    nueva = data.get("password_nueva") or ""
+    actual = str(data.get("password_actual") or "")
+    nueva = str(data.get("password_nueva") or "")
 
-    if not usuario.check_password(actual):
+    credenciales = sp.fila("sp_usuario_credenciales", usuario_id, False)
+    if not verificar_secreto(credenciales["password_hash"], actual):
         raise ApiError("password_incorrecta", "La contraseña actual no es correcta.", 400)
     if actual == nueva:
         raise ApiError("password_repetida", "La nueva contraseña debe ser distinta de la actual.", 400)
-    validar_password(nueva, usuario)
+    validar_password(nueva, credenciales["dni"])
 
-    usuario.set_password(nueva)
-    usuario.debe_cambiar_password = False
+    resultado = sp.llamar("sp_usuario_password", usuario_id, hash_secreto(nueva), False)
     db.session.commit()
     # Nuevo token (con la nueva huella) para esta pestaña; las demás sesiones quedan cerradas.
     return jsonify(
-        usuario=usuario.to_dict(),
-        access_token=_hacer_token(usuario, _rol_activo()),
+        usuario=resultado["p_usuario"],
+        access_token=_hacer_token(usuario_id, resultado["p_huella"], s["rol"]),
         mensaje="Contraseña actualizada correctamente.",
     )
 
@@ -223,76 +156,65 @@ def cambiar_password():
 @jwt_required()
 def actualizar_perfil():
     """El propio usuario puede actualizar su teléfono y dirección (no nombre ni DNI)."""
-    usuario = _usuario_actual_o_404()
-    data = request.get_json(silent=True) or {}
-    for campo, largo in (("telefono", 20), ("direccion", 200)):
-        if campo in data:
-            valor = (data.get(campo) or "").strip()[:largo]
-            setattr(usuario, campo, valor or None)
+    usuario_id = sesion()["usuario"]["id"]
+    resultado = sp.llamar("sp_usuario_perfil", usuario_id, sp.entidad(request.get_json(silent=True) or {}))
     db.session.commit()
-    return jsonify(usuario=usuario.to_dict())
+    return jsonify(usuario=resultado["p_usuario"])
 
 
 @bp.put("/auth/pin")
 @jwt_required()
 def configurar_pin():
     """El supervisor define o cambia su PIN de autorización (exige su contraseña)."""
-    from ..services.autorizacion import validar_pin_nuevo
-
-    usuario = _usuario_actual_o_404()
-    if not usuario.puede_autorizar:
-        raise ApiError(
-            "permiso_insuficiente", "Solo los supervisores y administradores tienen PIN de autorización.", 403
-        )
+    usuario_id = sesion()["usuario"]["id"]
+    # La base de datos responde 403 si ninguno de sus roles puede autorizar con PIN.
+    credenciales = sp.fila("sp_usuario_credenciales", usuario_id, True)
     data = request.get_json(silent=True) or {}
-    if not usuario.check_password(data.get("password_actual") or ""):
+    if not verificar_secreto(credenciales["password_hash"], str(data.get("password_actual") or "")):
         raise ApiError("password_incorrecta", "La contraseña actual no es correcta.", 400)
-    pin = validar_pin_nuevo(data.get("pin"), usuario)
-    usuario.set_pin(pin)
+    pin = validar_pin_nuevo(data.get("pin"), credenciales["dni"])
+    resultado = sp.llamar("sp_usuario_pin", usuario_id, hash_secreto(pin))
     db.session.commit()
-    return jsonify(usuario=usuario.to_dict(), mensaje="PIN de autorización actualizado.")
+    return jsonify(usuario=resultado["p_usuario"], mensaje="PIN de autorización actualizado.")
 
 
 # ---- Utilidades para otros blueprints ----
 
+_DEL_TOKEN = object()
 
-def _rol_activo():
+
+def sesion(permiso=None, rol_id=_DEL_TOKEN, exigir_activo=False, exigir_rol=False):
+    """Valida la sesión en la base de datos (sp_sesion) y la deja en `g.sesion`:
+    {"usuario": {...}, "rol": {...} | None, "permisos": [...], "huella": "..."}.
+    Con `permiso`, exige además que el rol activo lo tenga (require_permiso)."""
     claims = get_jwt()
-    rol_id = claims.get("rol_activo_id")
-    return db.session.get(Rol, rol_id) if rol_id else None
-
-
-def _usuario_actual():
-    # Los tokens de clientes de la tienda online ("cliente:<id>") no sirven en el sistema interno
-    if get_jwt().get("tipo") == "cliente" or not str(get_jwt_identity()).isdigit():
-        raise ApiError("token_de_cliente", "Esta sesión es de la tienda online, no del sistema de caja.", 403)
-    usuario = db.session.get(Usuario, int(get_jwt_identity()))
-    if usuario and get_jwt().get("sv") != _huella_sesion(usuario):
-        raise ApiError("sesion_revocada", "Tu contraseña cambió. Vuelve a iniciar sesión.", 401)
-    return usuario
-
-
-def _usuario_actual_o_404():
-    usuario = _usuario_actual()
-    if not usuario:
-        raise ApiError("usuario_no_encontrado", "El usuario de la sesión ya no existe.", 401)
-    return usuario
+    identidad = str(get_jwt_identity())
+    # Los tokens de clientes de la tienda online ("cliente:<id>") no sirven en el sistema interno.
+    usuario_id = int(identidad) if claims.get("tipo") != "cliente" and identidad.isdigit() else None
+    rol_activo = claims.get("rol_activo_id") if rol_id is _DEL_TOKEN else rol_id
+    g.sesion = sp.fila("sp_sesion", usuario_id, claims.get("sv"), rol_activo, permiso, exigir_activo, exigir_rol)
+    return g.sesion
 
 
 def require_permiso(codigo):
-    """Valida que el rol activo tenga el permiso indicado."""
-    rol = _rol_activo()
-    if not rol:
-        raise ApiError("rol_no_seleccionado", "Debe seleccionar un rol para operar.", 403)
-    usuario = _usuario_actual()
-    if not usuario or usuario.estado != "activo" or rol not in usuario.roles:
-        raise ApiError("rol_no_asignado", "El rol activo ya no está asignado a este usuario.", 403)
-    if usuario.debe_cambiar_password:
-        raise ApiError("cambio_password_requerido", "Debe cambiar su contraseña temporal antes de continuar.", 403)
-    if codigo not in {p.codigo for p in rol.permisos}:
-        raise ApiError(
-            "permiso_insuficiente",
-            f"El rol activo ({rol.nombre}) no tiene el permiso '{codigo}'.",
-            403,
-        )
-    return rol
+    """Valida que el rol activo tenga el permiso indicado. Devuelve el rol (dict)."""
+    return sesion(codigo)["rol"]
+
+
+def usuario_actual():
+    """Usuario de la sesión ya validada en esta petición (dict)."""
+    return (g.get("sesion") or sesion())["usuario"]
+
+
+def rol_actual():
+    """Rol activo de la sesión ya validada (dict o None)."""
+    return (g.get("sesion") or sesion())["rol"]
+
+
+def tiene_permiso(codigo):
+    """¿El rol activo (asignado al usuario) tiene el permiso? Sirve para elegir entre dos
+    caminos; no responde error: el require_permiso que sigue da el error que corresponda."""
+    try:
+        return codigo in (sesion()["permisos"] or [])
+    except ApiError:
+        return False

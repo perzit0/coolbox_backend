@@ -16,257 +16,177 @@ Comprobantes: la boleta se emite cuando el pedido queda pagado. Si un pedido pag
 (no se entregó), se emite una nota de crédito por anulación de la operación.
 
 Devoluciones: un pedido ya entregado se puede devolver (todo o parte) dentro de
-DEVOLUCION_DIAS_MAX días desde la entrega, con el PIN de un supervisor. El registro y el
-reingreso al stock los hace el procedimiento almacenado sp_pedido_devolver; el dinero se
-extorna al mismo medio de pago y se emite la nota de crédito que modifica la boleta.
+DEVOLUCION_DIAS_MAX días desde la entrega, con el PIN de un supervisor. El registro, el uso
+del PIN y el reingreso al stock los hace el procedimiento almacenado sp_pedido_devolver; el
+dinero se extorna al mismo medio de pago y se emite la nota de crédito que modifica la boleta.
 """
 
 from flask import Blueprint, current_app, jsonify, request
 from flask_jwt_extended import jwt_required
 
 from ..errors import ApiError
-from ..services.seguridad import patron_like
 from ..extensions import db
-from ..models import Pedido, PedidoComprobante, PedidoDevolucion, Sede, ahora
 from ..services import procedimientos as sp
 from ..services import sunat as sunat_svc
-from ..services.autorizacion import consumir_token
-from ..services.inventario import mover_stock
-from .auth import _usuario_actual, require_permiso
-from .ventas import rango_fechas
+from ..services.seguridad import huella_token
+from .auth import require_permiso, usuario_actual
+from .tienda import emitir_boleta_pedido
 
 bp = Blueprint("pedidos_online", __name__)
 PERMISO = "pedidos.gestionar"
 
 
-def _get(pid):
-    p = db.session.get(Pedido, pid)
-    if not p:
-        raise ApiError("pedido_no_encontrado", "El pedido no existe.", 404)
-    return p
+def _pedido(pid):
+    return sp.fila("sp_pedido_obtener", pid)["pedido"]
 
 
-def _vencer_cips():
-    """Cancela los pedidos PagoEfectivo cuyo CIP venció sin pago y devuelve el stock."""
-    vencidos = Pedido.query.filter(Pedido.estado == "pendiente_pago", Pedido.cip_expira < ahora()).all()
-    for p in vencidos:
-        _devolver_stock(p, None, "CIP de PagoEfectivo vencido sin pago")
-    if vencidos:
+def _emitir(doc):
+    """Emite el comprobante; si falla, el pedido ya cambió de estado y queda para reintentar."""
+    try:
+        sunat_svc.emitir(doc)
         db.session.commit()
-
-
-def _devolver_stock(pedido, usuario, motivo):
-    for d in pedido.detalles:
-        mover_stock(d.producto, d.cantidad, "cancel_web", usuario, f"Pedido {pedido.codigo} cancelado: {motivo}")
-    pedido.estado = "cancelado"
-    pedido.motivo_cancelacion = motivo[:240]
+    except Exception as exc:
+        db.session.rollback()
+        current_app.logger.error("Comprobante %s no emitido: %s", doc.codigo, exc)
+    return doc
 
 
 @bp.get("/pedidos-online")
 @jwt_required()
 def listar():
     require_permiso(PERMISO)
-    _vencer_cips()
-    q = Pedido.query
-    if request.args.get("estado"):
-        q = q.filter(Pedido.estado == request.args["estado"])
-    if request.args.get("sede", type=int):
-        q = q.filter(Pedido.sede_id == request.args.get("sede", type=int))
-    texto = (request.args.get("q") or "").strip()
-    if texto:
-        like = patron_like(texto)
-        q = q.filter(
-            db.or_(
-                Pedido.codigo.ilike(like),
-                Pedido.nro_documento.ilike(like),
-                Pedido.email.ilike(like),
-                Pedido.nombres.ilike(like),
-                Pedido.apellidos.ilike(like),
-            )
-        )
-    inicio, fin = rango_fechas(request.args.get("desde"), request.args.get("hasta"))
-    if inicio:
-        q = q.filter(Pedido.fecha >= inicio)
-    if fin:
-        q = q.filter(Pedido.fecha < fin)
-    pedidos = q.order_by(Pedido.id.desc()).limit(200).all()
-    conteo = dict(db.session.query(Pedido.estado, db.func.count(Pedido.id)).group_by(Pedido.estado).all())
-    return jsonify(
-        pedidos=[p.to_dict() for p in pedidos],
-        conteo=conteo,
-        sedes=[{"id": s.id, "nombre": s.nombre} for s in Sede.query.order_by(Sede.nombre).all()],
+    # Los pedidos PagoEfectivo con el CIP vencido se cancelan y su stock vuelve.
+    sp.llamar("sp_pedidos_vencer")
+    db.session.commit()
+    datos = sp.fila(
+        "sp_pedidos_listar",
+        request.args.get("estado"),
+        request.args.get("sede", type=int),
+        (request.args.get("q") or "").strip() or None,
+        request.args.get("desde"),
+        request.args.get("hasta"),
+        sp.cfg(),
     )
+    return jsonify(pedidos=datos["pedidos"], conteo=datos["conteo"], sedes=datos["sedes"])
 
 
 @bp.get("/pedidos-online/<int:pid>")
 @jwt_required()
 def obtener(pid):
     require_permiso(PERMISO)
-    return jsonify(pedido=_get(pid).to_dict())
+    return jsonify(pedido=_pedido(pid))
 
 
 @bp.post("/pedidos-online/<int:pid>/confirmar-pago")
 @jwt_required()
 def confirmar_pago(pid):
     require_permiso(PERMISO)
-    p = _get(pid)
-    if p.estado != "pendiente_pago":
-        raise ApiError("estado_invalido", "Solo se confirma el pago de pedidos pendientes de pago.", 409)
-    p.estado, p.fecha_pago = "pagado", ahora()
+    mensaje = sp.llamar("sp_pedido_confirmar_pago", pid)["p_mensaje"]
     db.session.commit()
-    from .tienda import emitir_boleta_pedido
-
-    emitir_boleta_pedido(p)
-    return jsonify(pedido=p.to_dict(), mensaje=f"Pago del pedido {p.codigo} confirmado.")
+    emitir_boleta_pedido(pid)
+    return jsonify(pedido=_pedido(pid), mensaje=mensaje)
 
 
 @bp.post("/pedidos-online/<int:pid>/listo")
 @jwt_required()
 def listo(pid):
     require_permiso(PERMISO)
-    p = _get(pid)
-    if p.estado != "pagado":
-        raise ApiError("estado_invalido", "Solo se preparan pedidos pagados.", 409)
-    p.estado, p.fecha_listo = "listo", ahora()
+    resultado = sp.llamar("sp_pedido_listo", pid)
     db.session.commit()
-    return jsonify(pedido=p.to_dict(), mensaje=f"Pedido {p.codigo} listo para recojo.")
+    return jsonify(pedido=resultado["p_pedido"], mensaje=resultado["p_mensaje"])
 
 
 @bp.post("/pedidos-online/<int:pid>/entregar")
 @jwt_required()
 def entregar(pid):
     require_permiso(PERMISO)
-    p = _get(pid)
-    if p.estado not in ("pagado", "listo"):
-        raise ApiError("estado_invalido", "Solo se entregan pedidos pagados.", 409)
-    doc = ((request.get_json(silent=True) or {}).get("nro_documento") or "").strip().upper()
-    if doc != p.nro_documento:
-        raise ApiError(
-            "documento_no_coincide",
-            f"El documento no coincide con el del comprador ({p.tipo_documento}). Solo el titular recoge el pedido.",
-            400,
-        )
-    p.estado, p.fecha_entrega = "entregado", ahora()
-    p.entregado_por_id = _usuario_actual().id
+    resultado = sp.llamar("sp_pedido_entregar", pid, usuario_actual()["id"], sp.entidad(request.get_json(silent=True) or {}))
     db.session.commit()
-    return jsonify(pedido=p.to_dict(), mensaje=f"Pedido {p.codigo} entregado a {p.nombres} {p.apellidos}.")
+    return jsonify(pedido=resultado["p_pedido"], mensaje=resultado["p_mensaje"])
 
 
 @bp.post("/pedidos-online/<int:pid>/cancelar")
 @jwt_required()
 def cancelar(pid):
     require_permiso(PERMISO)
-    p = _get(pid)
-    if p.estado in ("entregado", "cancelado"):
-        raise ApiError("estado_invalido", "Este pedido ya no se puede cancelar.", 409)
-    motivo = ((request.get_json(silent=True) or {}).get("motivo") or "").strip()
-    if len(motivo) < 5:
-        raise ApiError("motivo_requerido", "Indique el motivo de la cancelación.", 400)
-    _devolver_stock(p, _usuario_actual(), motivo)
+    resultado = sp.llamar("sp_pedido_cancelar", pid, usuario_actual()["id"], sp.entidad(request.get_json(silent=True) or {}))
     db.session.commit()
-    mensaje = f"Pedido {p.codigo} cancelado. El stock volvió al inventario."
+    mensaje = resultado["p_mensaje"]
     # Con boleta emitida, la anulación ante SUNAT se hace con nota de crédito.
-    boleta = p.comprobante("boleta")
-    if boleta and not boleta.comprobante_api_id:
-        # La boleta nunca llegó a crearse en la API: ya no se emitirá.
-        boleta.estado_sunat, boleta.sunat_mensaje = "anulado", "Pedido cancelado antes de emitir la boleta."
-        db.session.commit()
-    elif boleta:
-        nota = PedidoComprobante(pedido_id=p.id, tipo="nota_credito", fecha=ahora(), motivo=motivo[:240])
-        db.session.add(nota)
-        db.session.commit()
-        db.session.refresh(p)
-        _emitir(nota)
+    if resultado["p_nota_id"]:
+        nota = _emitir(sunat_svc.cargar("pedido_comprobante", resultado["p_nota_id"]))
         mensaje += (
             " Se emitió la nota de crédito."
             if nota.estado_sunat == "aceptado"
-            else (" La nota de crédito quedó pendiente: reintente desde el pedido.")
+            else " La nota de crédito quedó pendiente: reintente desde el pedido."
         )
-    return jsonify(pedido=p.to_dict(), mensaje=mensaje)
-
-
-def _emitir(comprobante):
-    try:
-        sunat_svc.emitir_pedido(comprobante)
-        db.session.commit()
-    except Exception:  # el pedido ya cambió de estado; el comprobante queda para reintentar
-        db.session.rollback()
+    return jsonify(pedido=_pedido(pid), mensaje=mensaje)
 
 
 @bp.post("/pedidos-online/<int:pid>/comprobante/<tipo>")
 @jwt_required()
 def reintentar_comprobante(pid, tipo):
     require_permiso(PERMISO)
-    p = _get(pid)
-    if tipo == "boleta" and p.estado in ("pagado", "listo", "entregado"):
-        from .tienda import emitir_boleta_pedido
-
-        emitir_boleta_pedido(p)
+    pedido = _pedido(pid)
+    if tipo == "boleta" and pedido["estado"] in ("pagado", "listo", "entregado"):
+        emitir_boleta_pedido(pid)
     else:
-        comprobante = p.comprobante(tipo)
-        if not comprobante:
+        doc = sunat_svc.cargar("pedido_comprobante", sp.valor("sp_pedido_comprobante_id", pid, None, None, tipo))
+        if not doc:
             raise ApiError("comprobante_no_encontrado", "El pedido no tiene ese comprobante.", 404)
-        if comprobante.estado_sunat != "aceptado":
-            _emitir(comprobante)
-    db.session.refresh(p)
-    return jsonify(pedido=p.to_dict())
+        if doc.estado_sunat != "aceptado":
+            _emitir(doc)
+    return jsonify(pedido=_pedido(pid))
 
 
 @bp.get("/pedidos-online/<int:pid>/comprobante/<tipo>/<formato>")
 @jwt_required()
 def descargar_comprobante(pid, tipo, formato):
     require_permiso(PERMISO)
-    comprobante = _get(pid).comprobante(tipo)
-    return sunat_svc.entregar(comprobante, comprobante.tipo if comprobante else None, formato)
+    _pedido(pid)  # 404 si el pedido no existe
+    doc = sunat_svc.cargar("pedido_comprobante", sp.valor("sp_pedido_comprobante_id", pid, None, None, tipo))
+    return sunat_svc.entregar(doc, doc.documento if doc else None, formato)
 
 
 # ------------------------------------------------------------------ devoluciones después de la entrega
 
 
-def _emitir_nota_devolucion(devolucion):
-    try:
-        sunat_svc.emitir_nota_devolucion_pedido(devolucion)
-        db.session.commit()
-    except Exception as exc:  # la devolución ya está registrada; la nota queda para reintentar
-        db.session.rollback()
-        current_app.logger.error("Nota de crédito de %s no emitida: %s", devolucion.codigo, exc)
+def _devolucion(did):
+    datos = sp.fila("sp_pedido_devolucion_obtener", did)
+    if not datos:
+        raise sp.no_encontrado()
+    return datos
 
 
 @bp.post("/pedidos-online/<int:pid>/devoluciones")
 @jwt_required()
 def devolver(pid):
     require_permiso(PERMISO)
-    sp.exigir()
-    usuario = _usuario_actual()
-    pedido = _get(pid)
     data = request.get_json(silent=True) or {}
     items = data.get("items")
-    autorizacion = consumir_token(data.get("autorizacion_token"), "DEVOLUCION", usuario)
     devolucion_id = sp.llamar(
         "sp_pedido_devolver",
-        pedido.id,
-        usuario.id,
-        autorizacion.supervisor_id,
-        data.get("motivo"),
-        (data.get("metodo_reembolso") or "").strip().lower(),
-        data.get("nro_operacion"),
+        pid,
+        usuario_actual()["id"],
+        huella_token(data.get("autorizacion_token")),
+        sp.texto(data.get("motivo")),
+        str(data.get("metodo_reembolso") or "").strip().lower(),
+        sp.texto(data.get("nro_operacion")),
         sp.json_param(items if isinstance(items, list) else []),
-        current_app.config.get("DEVOLUCION_DIAS_MAX", 7),
-        current_app.config.get("ZONA_HORARIA_HORAS", -5),
+        sp.cfg(),
     )["p_devolucion_id"]
     db.session.commit()  # devolución, stock y uso del PIN en la misma transacción
-    devolucion = db.session.get(PedidoDevolucion, devolucion_id)
-    _emitir_nota_devolucion(devolucion)
-    db.session.refresh(pedido)
+    nota = _emitir(sunat_svc.cargar("pedido_devolucion", devolucion_id))
+    datos = _devolucion(devolucion_id)
     return (
         jsonify(
-            pedido=pedido.to_dict(),
-            devolucion=devolucion.to_dict(),
+            pedido=datos["pedido"],
+            devolucion=datos["devolucion"],
             mensaje=(
-                f"Devolución {devolucion.codigo} registrada por S/ {devolucion.total}. "
+                f"Devolución {datos['codigo']} registrada por S/ {datos['total']}. "
                 + (
                     "Se emitió la nota de crédito."
-                    if devolucion.estado_sunat == "aceptado"
+                    if nota.estado_sunat == "aceptado"
                     else "La nota de crédito quedó pendiente: reintente desde el pedido."
                 )
             ),
@@ -279,15 +199,19 @@ def devolver(pid):
 @jwt_required()
 def reintentar_nota_devolucion(did):
     require_permiso(PERMISO)
-    devolucion = db.get_or_404(PedidoDevolucion, did)
-    if devolucion.estado_sunat != "aceptado":
-        _emitir_nota_devolucion(devolucion)
-    return jsonify(pedido=devolucion.pedido.to_dict(), devolucion=devolucion.to_dict())
+    _devolucion(did)  # 404 si no existe
+    doc = sunat_svc.cargar("pedido_devolucion", did)
+    if doc.estado_sunat != "aceptado":
+        _emitir(doc)
+    datos = _devolucion(did)
+    return jsonify(pedido=datos["pedido"], devolucion=datos["devolucion"])
 
 
 @bp.get("/pedidos-online/devoluciones/<int:did>/comprobante/<formato>")
 @jwt_required()
 def descargar_nota_devolucion(did, formato):
     require_permiso(PERMISO)
-    devolucion = db.get_or_404(PedidoDevolucion, did)
-    return sunat_svc.entregar(devolucion, "nota_credito", formato, "La nota de crédito aún no está disponible.")
+    _devolucion(did)  # 404 si no existe
+    return sunat_svc.entregar(
+        sunat_svc.cargar("pedido_devolucion", did), "nota_credito", formato, "La nota de crédito aún no está disponible."
+    )

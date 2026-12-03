@@ -11,7 +11,6 @@ fue alterado. Las escrituras se hacen con sp_archivo_registrar (db/procedimiento
 from sqlalchemy import CheckConstraint
 
 from .extensions import db
-from .models import ahora, iso
 
 TIPOS = ("boleta", "factura", "nota_credito")
 FORMATOS = ("pdf", "xml", "cdr")
@@ -35,29 +34,10 @@ class ComprobanteArchivo(db.Model):
     cliente_nombre = db.Column(db.String(200))
     origen = db.Column(db.String(20))  # venta, devolucion, pedido, pedido_devolucion
     origen_codigo = db.Column(db.String(20))  # V-000001, D-000001, P-000001, DW-000001
-    bytes = db.Column(db.Integer, nullable=False, default=0)
+    bytes = db.Column(db.Integer, nullable=False)
     sha256 = db.Column(db.String(64), nullable=False)
-    en_nube = db.Column(db.Boolean, nullable=False, default=False)
-    fecha_guardado = db.Column(db.DateTime(timezone=True), nullable=False, default=ahora)
-
-    def to_dict(self):
-        return {
-            "id": self.id,
-            "ruta": self.ruta,
-            "nombre": self.ruta.rsplit("/", 1)[-1],
-            "tipo": self.tipo,
-            "formato": self.formato,
-            "comprobante": f"{self.serie}-{self.numero}" if self.serie and self.numero else None,
-            "fecha_emision": self.fecha_emision.isoformat() if self.fecha_emision else None,
-            "cliente_documento": self.cliente_documento,
-            "cliente_nombre": self.cliente_nombre,
-            "origen": self.origen,
-            "origen_codigo": self.origen_codigo,
-            "bytes": self.bytes,
-            "sha256": self.sha256,
-            "en_nube": self.en_nube,
-            "fecha_guardado": iso(self.fecha_guardado),
-        }
+    en_nube = db.Column(db.Boolean, nullable=False)
+    fecha_guardado = db.Column(db.DateTime(timezone=True), nullable=False)
 
 
 class RespaldoEquipo(db.Model):
@@ -67,9 +47,9 @@ class RespaldoEquipo(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     equipo = db.Column(db.String(80), nullable=False, unique=True)  # nombre de la PC
     carpeta = db.Column(db.String(200))  # carpeta local donde guarda
-    archivos = db.Column(db.Integer, nullable=False, default=0)  # archivos que tiene
-    bytes = db.Column(db.BigInteger, nullable=False, default=0)
-    descargados = db.Column(db.Integer, nullable=False, default=0)  # en la última pasada
-    pendientes = db.Column(db.Integer, nullable=False, default=0)
-    errores = db.Column(db.Integer, nullable=False, default=0)
-    ultimo_contacto = db.Column(db.DateTime(timezone=True), nullable=False, default=ahora)
+    archivos = db.Column(db.Integer, nullable=False)  # archivos que tiene
+    bytes = db.Column(db.BigInteger, nullable=False)
+    descargados = db.Column(db.Integer, nullable=False)  # en la última pasada
+    pendientes = db.Column(db.Integer, nullable=False)
+    errores = db.Column(db.Integer, nullable=False)
+    ultimo_contacto = db.Column(db.DateTime(timezone=True), nullable=False)
