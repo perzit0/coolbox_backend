@@ -139,9 +139,7 @@ def create_app(config_object="config.Config"):
     ):
         app.register_blueprint(blueprint, url_prefix="/api")
 
-    # Auto-seed en el primer arranque (útil para Render + Supabase, ya que
-    # Supabase no soporta bien Alembic si se usa el pooler; con create_all
-    # más el catálogo maestro tenemos un despliegue reproducible).
+    
     with app.app_context():
         from . import models  # noqa: F401 - registra los modelos
 

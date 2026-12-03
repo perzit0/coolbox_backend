@@ -5,7 +5,8 @@
 # DATABASE_URL manualmente con el string de conexión "Session pooler" de
 # Supabase (formato postgresql://postgres.xxxx:PASSWORD@aws-...supabase.com:5432/postgres).
 #
-# El seed se ejecuta automáticamente al iniciar la app; no hace falta un
+# El seed mínimo (permisos, roles y administrador inicial) se ejecuta al iniciar
+# la app; el catálogo demo solo con SEED_CATALOGO=1. No hace falta un
 # preDeployCommand aparte, lo que evita el error "ModuleNotFoundError" al
 # ejecutar scripts que dependen del app context.
 

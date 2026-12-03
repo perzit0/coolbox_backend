@@ -3,15 +3,16 @@
 El código de venta se genera de forma correlativa (V-000001) al confirmarla.
 Toda venta se registra en la caja abierta del cajero que la cobra.
 Al registrar la venta se descuenta stock; al anularla se devuelve stock.
-Ambos movimientos quedan en el kardex.
+Ambos movimientos quedan registrados en `movimiento_stock` (traza interna de auditoría).
 
-Medios de pago (como en una caja real de Lima):
+Medio de pago (como en una caja real de Lima): cada venta se cobra con UNO SOLO.
     efectivo  -> monto recibido y vuelto
     tarjeta   -> POS (POS_PROVEEDOR), débito/crédito y N° de operación del voucher
     yape/plin -> QR de la tienda, N° de operación de la app
 En este proyecto el POS es de pruebas: la pantalla de caja muestra "inserte su tarjeta /
 escanee el QR" y el cajero confirma el pago; el N° de operación lo genera ese POS simulado.
-Una venta puede pagarse con varios medios (pago mixto); la suma debe ser igual al total.
+El API recibe `pagos` como lista con EXACTAMENTE un elemento y su monto es el total que
+calcula el servidor (no el que diga el navegador).
 
 Precios: los fija la empresa (precio de lista y promociones vigentes). En caja no se
 aplican descuentos manuales.
@@ -35,7 +36,7 @@ from ..services import sunat as sunat_svc
 from ..services.autorizacion import consumir_token
 from ..services.caja import exigir_caja_abierta
 from ..services.inventario import mover_stock
-from ..services.pagos import MARCAS_TARJETA, METODOS_PAGO, PROVEEDORES_POS, TIPOS_TARJETA
+from ..services.pagos import MARCAS_TARJETA, METODOS_COBRO, METODOS_PAGO, PROVEEDORES_POS, TIPOS_TARJETA
 from ..services.tiempo import zona_local
 from .auth import _usuario_actual, require_permiso
 
@@ -82,11 +83,10 @@ def listar_ventas():
     estado = request.args.get("estado")
     if estado in ("completada", "anulada"):
         query = query.filter(Venta.estado == estado)
+    # Filtro por medio de pago: se busca en la venta y en su fila de venta_pago.
     metodo = request.args.get("metodo_pago")
     if metodo in METODOS_PAGO:
         query = query.filter(db.or_(Venta.metodo_pago == metodo, Venta.pagos.any(VentaPago.metodo == metodo)))
-    elif metodo == "mixto":
-        query = query.filter(Venta.metodo_pago == "mixto")
     usuario_id = request.args.get("usuario_id", type=int)
     if usuario_id:
         query = query.filter(Venta.usuario_id == usuario_id)
@@ -247,100 +247,100 @@ def _decimal(valor, mensaje):
         raise ApiError("monto_invalido", mensaje, 400) from None
 
 
-def _leer_pagos(data, total):
-    """Normaliza y valida los pagos. Devuelve [dict] listos para VentaPago.
+def _leer_pago(data, total):
+    """Valida el ÚNICO pago de la venta y devuelve un dict listo para VentaPago.
 
-    Compatibilidad: si no llega `pagos`, se arma uno solo con `metodo_pago`
-    (y `monto_recibido` para efectivo), como en la versión anterior.
+    Contrato del API: `pagos` es una lista con exactamente un elemento, por ejemplo
+        {"pagos": [{"metodo": "efectivo", "monto_recibido": 200}]}
+        {"pagos": [{"metodo": "yape", "nro_operacion": "12345678"}]}
+    - 0 pagos o más de 1 -> 400 (error "pago_unico").
+    - El monto del pago SIEMPRE es `total`, calculado por el servidor. Si el navegador
+      envía un monto distinto (p. ej. cambió una promoción mientras cobraba) -> 409,
+      para que el cajero vuelva a cobrar el importe correcto.
     """
+    # 1) Exactamente un pago en la lista
     pagos = data.get("pagos")
-    if not pagos:
-        pagos = [
-            {
-                "metodo": data.get("metodo_pago") or "efectivo",
-                "monto": str(total),
-                "monto_recibido": data.get("monto_recibido"),
-                "nro_operacion": data.get("nro_operacion"),
-                "proveedor": data.get("proveedor"),
-            }
-        ]
-    if not isinstance(pagos, list) or len(pagos) > 4:
-        raise ApiError("pagos_invalidos", "Indique entre 1 y 4 medios de pago.", 400)
-
-    limpios, suma, hay_efectivo = [], Decimal("0"), False
-    for p in pagos:
-        metodo = (p.get("metodo") or "").strip().lower()
-        if metodo not in METODOS_PAGO:
-            raise ApiError("metodo_invalido", "Método de pago no soportado.", 400)
-        monto = _decimal(p.get("monto"), "Cada pago debe tener un monto numérico.")
-        if monto <= 0:
-            raise ApiError("monto_invalido", "Cada pago debe tener un monto mayor a cero.", 400)
-        fila = {
-            "metodo": metodo,
-            "monto": monto,
-            "monto_recibido": None,
-            "vuelto": None,
-            "proveedor": None,
-            "tipo_tarjeta": None,
-            "nro_operacion": None,
-            "marca_tarjeta": None,
-        }
-        if metodo == "efectivo":
-            if hay_efectivo:
-                raise ApiError("pagos_invalidos", "Registre el efectivo en un solo pago.", 400)
-            hay_efectivo = True
-            if p.get("monto_recibido") not in (None, ""):
-                recibido = _decimal(p["monto_recibido"], "El monto recibido debe ser numérico.")
-                if recibido < monto:
-                    raise ApiError("monto_insuficiente", f"El efectivo recibido no cubre S/ {monto}.", 400)
-                fila["monto_recibido"], fila["vuelto"] = recibido, (recibido - monto).quantize(CENTIMO)
-        else:
-            nro = re.sub(r"\s+", "", str(p.get("nro_operacion") or "")).upper()
-            if not re.fullmatch(r"[A-Z0-9-]{4,30}", nro):
-                raise ApiError(
-                    "operacion_requerida",
-                    f"Ingrese el N° de operación del pago con {metodo} (4 a 30 caracteres, letras o números).",
-                    400,
-                )
-            fila["nro_operacion"] = nro
-            if metodo in ("tarjeta", "qr"):
-                # El POS de la tienda (configurable); se acepta otro de la lista si se indica.
-                proveedor = (p.get("proveedor") or current_app.config.get("POS_PROVEEDOR") or "").strip()
-                if proveedor not in PROVEEDORES_POS:
-                    raise ApiError("proveedor_invalido", "El POS indicado no está registrado.", 400)
-                fila["proveedor"] = proveedor
-            if metodo == "tarjeta":
-                marca = (p.get("marca_tarjeta") or "").strip()
-                if marca and marca not in MARCAS_TARJETA:
-                    raise ApiError("marca_tarjeta_invalida", "Marca de tarjeta no válida.", 400)
-                fila["marca_tarjeta"] = marca or None
-                tipo = (p.get("tipo_tarjeta") or "").strip().lower()
-                if tipo not in TIPOS_TARJETA:
-                    raise ApiError("tipo_tarjeta_requerido", "Indique si la tarjeta es de débito o crédito.", 400)
-                fila["tipo_tarjeta"] = tipo
-            # Un mismo N° de operación no puede cobrarse dos veces (p. ej. una captura de Yape reutilizada)
-            repetido = (
-                VentaPago.query.join(Venta)
-                .filter(VentaPago.metodo == metodo, VentaPago.nro_operacion == nro, Venta.estado == "completada")
-                .first()
-            )
-            if repetido or any(x["nro_operacion"] == nro and x["metodo"] == metodo for x in limpios):
-                raise ApiError(
-                    "operacion_repetida",
-                    f"El N° de operación {nro} ya fue usado en la venta "
-                    f"{repetido.venta.codigo if repetido else 'actual'}.",
-                    409,
-                )
-        suma += monto
-        limpios.append(fila)
-
-    if suma != total:
+    if not isinstance(pagos, list) or len(pagos) != 1 or not isinstance(pagos[0], dict):
         raise ApiError(
-            "pagos_no_cuadran",
-            f"La suma de los pagos (S/ {suma}) debe ser igual al total de la venta (S/ {total}).",
+            "pago_unico",
+            "Cada venta se cobra con un solo medio de pago: envíe exactamente un pago "
+            "(efectivo, tarjeta, Yape o Plin).",
             400,
         )
-    return limpios
+    p = pagos[0]
+
+    # 2) Medio de pago permitido en caja
+    metodo = (p.get("metodo") or "").strip().lower()
+    if metodo not in METODOS_COBRO:
+        raise ApiError("metodo_invalido", "Método de pago no soportado (efectivo, tarjeta, Yape o Plin).", 400)
+
+    # 3) El importe lo fija el servidor: si llega uno, debe coincidir con el total
+    if p.get("monto") not in (None, ""):
+        monto_cliente = _decimal(p.get("monto"), "El monto del pago debe ser numérico.")
+        if monto_cliente != total:
+            raise ApiError(
+                "monto_distinto",
+                f"El total de la venta es S/ {total} y el pago indicado es S/ {monto_cliente}. "
+                "Vuelva a cobrar el total actualizado.",
+                409,
+            )
+    fila = {
+        "metodo": metodo,
+        "monto": total,
+        "monto_recibido": None,
+        "vuelto": None,
+        "proveedor": None,
+        "tipo_tarjeta": None,
+        "nro_operacion": None,
+        "marca_tarjeta": None,
+    }
+
+    # 4a) Efectivo: si se indica lo recibido, debe cubrir el total y se calcula el vuelto
+    if metodo == "efectivo":
+        if p.get("monto_recibido") not in (None, ""):
+            recibido = _decimal(p["monto_recibido"], "El monto recibido debe ser numérico.")
+            if recibido < total:
+                raise ApiError("monto_insuficiente", f"El efectivo recibido no cubre S/ {total}.", 400)
+            fila["monto_recibido"], fila["vuelto"] = recibido, (recibido - total).quantize(CENTIMO)
+        return fila
+
+    # 4b) Tarjeta, Yape o Plin: N° de operación del voucher o de la app (lo genera el POS de pruebas)
+    nro = re.sub(r"\s+", "", str(p.get("nro_operacion") or "")).upper()
+    if not re.fullmatch(r"[A-Z0-9-]{4,30}", nro):
+        raise ApiError(
+            "operacion_requerida",
+            f"Ingrese el N° de operación del pago con {metodo} (4 a 30 caracteres, letras o números).",
+            400,
+        )
+    fila["nro_operacion"] = nro
+    if metodo == "tarjeta":
+        # POS de la tienda (configurable); se acepta otro de la lista si se indica.
+        proveedor = (p.get("proveedor") or current_app.config.get("POS_PROVEEDOR") or "").strip()
+        if proveedor not in PROVEEDORES_POS:
+            raise ApiError("proveedor_invalido", "El POS indicado no está registrado.", 400)
+        fila["proveedor"] = proveedor
+        marca = (p.get("marca_tarjeta") or "").strip()
+        if marca and marca not in MARCAS_TARJETA:
+            raise ApiError("marca_tarjeta_invalida", "Marca de tarjeta no válida.", 400)
+        fila["marca_tarjeta"] = marca or None
+        tipo = (p.get("tipo_tarjeta") or "").strip().lower()
+        if tipo not in TIPOS_TARJETA:
+            raise ApiError("tipo_tarjeta_requerido", "Indique si la tarjeta es de débito o crédito.", 400)
+        fila["tipo_tarjeta"] = tipo
+
+    # 5) Un mismo N° de operación no puede cobrarse dos veces (p. ej. una captura de Yape reutilizada)
+    repetido = (
+        VentaPago.query.join(Venta)
+        .filter(VentaPago.metodo == metodo, VentaPago.nro_operacion == nro, Venta.estado == "completada")
+        .first()
+    )
+    if repetido:
+        raise ApiError(
+            "operacion_repetida",
+            f"El N° de operación {nro} ya fue usado en la venta {repetido.venta.codigo}.",
+            409,
+        )
+    return fila
 
 
 @bp.post("/ventas")
@@ -425,8 +425,8 @@ def crear_venta():
     base = (total / (Decimal("1") + igv_rate)).quantize(CENTIMO)
     igv = (total - base).quantize(CENTIMO)
 
-    pagos = _leer_pagos(data, total)
-    efectivo = next((p for p in pagos if p["metodo"] == "efectivo"), None)
+    # Un solo pago por venta; su monto es el total calculado arriba.
+    pago = _leer_pago(data, total)
 
     venta = Venta(
         # Código provisional único: dos cajas pueden registrar ventas a la vez
@@ -437,13 +437,14 @@ def crear_venta():
         cliente_nombre=cliente_nombre,
         cliente_documento=cliente_documento,
         **_datos_verificados(cliente_documento, cliente_nombre),
-        metodo_pago=pagos[0]["metodo"] if len(pagos) == 1 else "mixto",
+        metodo_pago=pago["metodo"],
         descuento=descuento,
         subtotal=base,
         igv=igv,
         total=total,
-        monto_recibido=efectivo["monto_recibido"] if efectivo else None,
-        vuelto=efectivo["vuelto"] if efectivo else None,
+        # Copia del efectivo recibido y el vuelto en la venta (para el ticket y el historial)
+        monto_recibido=pago["monto_recibido"],
+        vuelto=pago["vuelto"],
         estado="completada",
         caja_id=caja.id,
     )
@@ -451,8 +452,8 @@ def crear_venta():
     db.session.flush()
     venta.codigo = f"V-{venta.id:06d}"
 
-    for p in pagos:
-        db.session.add(VentaPago(venta_id=venta.id, **p))
+    # Una sola fila en venta_pago con el detalle del cobro (N° de operación, POS, vuelto...)
+    db.session.add(VentaPago(venta_id=venta.id, **pago))
     for producto, cantidad, precio_unit, sub, desc_linea, promo in lineas:
         db.session.add(
             VentaDetalle(

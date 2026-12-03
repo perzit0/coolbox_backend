@@ -1,4 +1,4 @@
-"""Operaciones de stock con registro automático en el kardex."""
+"""Operaciones de stock con registro automático en `movimiento_stock` (traza interna de auditoría)."""
 
 from ..errors import ApiError
 from ..extensions import db

@@ -18,7 +18,7 @@ from sqlalchemy import CheckConstraint, ForeignKey, UniqueConstraint
 from sqlalchemy.dialects.postgresql import JSONB
 
 from .extensions import db
-from .models import ahora, iso
+from .models import ahora
 
 TIPOS_DOCUMENTO = ("DNI", "CE", "RUC", "PASAPORTE")
 ORIGENES = ("caja", "tienda", "manual", "integracion")
@@ -107,14 +107,6 @@ class ApiTraza(db.Model):
     ip = db.Column(db.String(64))
     lote_id = db.Column(db.Integer, ForeignKey("integracion_lote.id", ondelete="SET NULL"))
     fecha = db.Column(db.DateTime(timezone=True), nullable=False, default=ahora, index=True)
-
-
-def fila_a_dict(fila):
-    """Convierte una fila devuelta por un procedimiento en un dict serializable."""
-    datos = {}
-    for clave, valor in dict(fila).items():
-        datos[clave] = iso(valor) if hasattr(valor, "isoformat") and hasattr(valor, "hour") else valor
-    return datos
 
 
 class IntegracionSocio(db.Model):

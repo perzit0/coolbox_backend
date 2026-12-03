@@ -22,7 +22,7 @@ Reglas:
 - El SKU lo genera el sistema al registrar el producto; no se escribe a mano.
 - Es inmutable: si se registró mal la familia o la marca, se desactiva el
   producto y se registra uno nuevo (así no se rompe el historial de ventas
-  ni el kardex, que referencian el SKU).
+  ni la traza de movimientos de stock, que referencian el producto).
 - Las familias avanzan de 10 en 10 para dejar espacio a nuevas familias
   intermedias sin reordenar códigos.
 """

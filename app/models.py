@@ -276,7 +276,11 @@ class Producto(db.Model):
 
 
 class MovimientoStock(db.Model):
-    """Kardex: cada cambio de stock queda registrado con su motivo y autor."""
+    """Traza interna de stock (auditoría): cada cambio queda registrado con su motivo y autor.
+
+    La escribe services/inventario.mover_stock(): alta de producto, Almacén, ventas, anulaciones,
+    devoluciones y pedidos de la tienda online.
+    """
 
     __tablename__ = "movimiento_stock"
     TIPOS = ("inicial", "entrada", "salida", "ajuste", "venta", "anulacion", "pedido_web", "cancel_web", "devolucion")
@@ -295,22 +299,6 @@ class MovimientoStock(db.Model):
     producto = relationship("Producto")
     usuario = relationship("Usuario")
     venta = relationship("Venta")
-
-    def to_dict(self):
-        return {
-            "id": self.id,
-            "producto_id": self.producto_id,
-            "producto_sku": self.producto.sku if self.producto else None,
-            "producto_nombre": self.producto.nombre if self.producto else None,
-            "tipo": self.tipo,
-            "cantidad": self.cantidad,
-            "stock_anterior": self.stock_anterior,
-            "stock_nuevo": self.stock_nuevo,
-            "motivo": self.motivo,
-            "usuario_nombre": self.usuario.nombre_completo if self.usuario else "Sistema",
-            "venta_codigo": self.venta.codigo if self.venta else None,
-            "fecha": iso(self.fecha),
-        }
 
 
 class Caja(db.Model):
@@ -367,7 +355,7 @@ class Caja(db.Model):
 
 class Venta(db.Model):
     __tablename__ = "venta"
-    # efectivo | tarjeta (POS) | qr (QR del POS) | yape | plin (directos) | mixto -> ver services/pagos.py
+    # Medio de pago: efectivo | tarjeta (POS) | yape | plin (ver services/pagos.py); "qr" solo en ventas antiguas.
 
     id = db.Column(db.Integer, primary_key=True)
     codigo = db.Column(db.String(20), nullable=False, unique=True)  # V-000001
@@ -385,7 +373,7 @@ class Venta(db.Model):
     cliente_direccion = db.Column(db.String(240))
     cliente_ubigeo = db.Column(db.String(6))
     cliente_verificado = db.Column(db.String(10))  # RENIEC | SUNAT | CLIENTES | NULL (a mano)
-    # Método único, o "mixto" si se pagó con varios (el detalle está en venta_pago).
+    # Medio con el que se cobró la venta (uno solo); el detalle del cobro está en venta_pago.
     metodo_pago = db.Column(db.String(30), nullable=False, default="efectivo")
     descuento = db.Column(db.Numeric(10, 2), nullable=False, default=0)
     subtotal = db.Column(db.Numeric(10, 2), nullable=False, default=0)
@@ -439,7 +427,12 @@ class Venta(db.Model):
         return "parcial"
 
     def pagos_efectivos(self):
-        """[(metodo, monto)] de la venta. Las ventas antiguas no tienen filas en venta_pago."""
+        """[(metodo, monto)] cobrados en la venta (caja, reportes y devoluciones lo usan).
+
+        Toda venta nueva tiene una sola fila en venta_pago. Se devuelve una lista para
+        leer igual las ventas guardadas antes: las más antiguas no tienen fila en
+        venta_pago y se arma con `metodo_pago` y el total.
+        """
         if self.pagos:
             return [(p.metodo, Decimal(str(p.monto))) for p in self.pagos]
         return [(self.metodo_pago, Decimal(str(self.total)))]
@@ -540,9 +533,9 @@ class VentaDetalle(db.Model):
 
 
 class VentaPago(db.Model):
-    """Cada medio de pago usado en una venta (permite pago mixto).
+    """Detalle del pago de una venta: una fila por venta (un solo medio de pago).
 
-    Para tarjeta, QR, Yape y Plin se guarda el N° de operación del voucher o
+    Para tarjeta, Yape y Plin se guarda el N° de operación del voucher o
     de la app: con él se concilia contra el cierre del POS o el reporte de Yape.
     Nunca se guarda el número de la tarjeta.
     """

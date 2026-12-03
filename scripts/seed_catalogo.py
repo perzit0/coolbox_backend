@@ -1,17 +1,26 @@
-"""Seed idempotente que carga catálogo maestro + demo:
+"""Seed idempotente: datos que el sistema necesita para arrancar + catálogo demo opcional.
 
-- Permisos y roles (catálogo maestro). Retira roles obsoletos (Cajero, Almacenero).
+Se invoca automáticamente al iniciar la app (ver app/__init__.py).
+
+SIEMPRE (en cada arranque, también en Render + Supabase):
+- Permisos y roles: se sincronizan con app/services/roles.py. Los permisos que ya no
+  están en el catálogo se borran de la base (primero se quitan de los roles).
+- Administrador inicial: si la base no tiene ningún administrador, se crea uno con
+  ADMIN_INICIAL_EMAIL / ADMIN_INICIAL_PASSWORD (debe cambiar la clave al entrar).
+
+SOLO CON SEED_CATALOGO=1 (por defecto apagado; útil para una base nueva o para pruebas):
 - Familias, subfamilias y marcas (estructura del SKU de 8 dígitos).
 - 145 productos reales de coolbox.pe (95 iniciales + 50 de la tienda online) (nombre, referencia, precio e imagen
   oficial publicados en la tienda en línea de Coolbox, octubre 2026).
 - Migra los 20 productos de la versión anterior (LAP001, CEL001...) a su
   equivalente real, conservando su stock y su historial de ventas.
 - Asigna SKU a cualquier producto que aún no lo tenga.
-- Usuarios demo: administrador, cajero y supervisor de caja (este último también puede trabajar como cajero).
-  El supervisor y el administrador demo reciben un PIN de autorización si aún no tienen uno.
+- Datos de la tienda online (scripts/seed_tienda.py): sedes de recojo y promociones demo.
+- Usuarios demo (además requiere SEED_USUARIOS_DEMO=1 y DEMO_PASSWORD): cajero y
+  supervisora de caja (también cajera). La supervisora recibe el PIN DEMO_PIN.
 
-Se invoca automáticamente al iniciar la app (ver app/__init__.py) para que
-Render + Supabase queden listos sin comandos manuales adicionales.
+A mano: `python -m scripts.seed_catalogo` carga todo, incluido el catálogo, aunque
+SEED_CATALOGO esté apagado (es una orden explícita).
 """
 
 import re
@@ -20,10 +29,10 @@ from datetime import date
 from flask import current_app
 
 from app.extensions import db
-from app.models import Familia, Marca, MovimientoStock, Permiso, Producto, Rol, Subfamilia, Usuario, Venta
+from app.models import Familia, Marca, MovimientoStock, Permiso, Producto, Rol, Subfamilia, Usuario
 from app.services.catalogo import FAMILIAS, FAMILIAS_ANTERIORES, MARCAS, siguiente_sku
 from app.services.email_generator import build_email
-from app.services.roles import PERMISOS, ROLES, ROLES_OBSOLETOS
+from app.services.roles import PERMISOS, ROLES
 
 IMG = "https://coolboxpe.vteximg.com.br/arquivos/ids/"
 
@@ -1122,16 +1131,28 @@ EQUIVALENCIAS_ANTERIORES = {
 
 
 def _seed_permisos():
+    """Sincroniza la tabla `permiso` con el catálogo PERMISOS de app/services/roles.py."""
+    catalogo = dict(PERMISOS)
+    # 1) Crear los permisos nuevos y actualizar la descripción de los existentes.
     for codigo, descripcion in PERMISOS:
         existente = Permiso.query.filter_by(codigo=codigo).first()
         if not existente:
             db.session.add(Permiso(codigo=codigo, descripcion=descripcion))
         else:
             existente.descripcion = descripcion
+    # 2) Borrar los permisos que ya no están en el catálogo (idempotente: si no hay, no hace nada).
+    #    Antes se quitan de cada rol: así se borran sus filas de `rol_permiso` y no queda
+    #    ninguna llave foránea apuntando al permiso eliminado.
+    for sobrante in Permiso.query.filter(Permiso.codigo.notin_(list(catalogo))).all():
+        for rol in list(sobrante.roles):
+            rol.permisos.remove(sobrante)
+        db.session.flush()
+        db.session.delete(sobrante)
     db.session.commit()
 
 
 def _seed_roles():
+    """Crea o actualiza cada rol de ROLES y le asigna exactamente sus permisos."""
     permisos_por_codigo = {p.codigo: p for p in Permiso.query.all()}
     for datos in ROLES:
         rol = Rol.query.filter_by(codigo=datos["codigo"]).first()
@@ -1142,33 +1163,6 @@ def _seed_roles():
         rol.descripcion = datos["descripcion"]
         rol.es_admin = datos["es_admin"]
         rol.permisos = [permisos_por_codigo[c] for c in datos["permisos"] if c in permisos_por_codigo]
-    db.session.commit()
-
-
-def _retirar_roles_obsoletos():
-    """Elimina roles retirados (Cajero, Almacenero) sin perder usuarios ni ventas.
-
-    Si el rol tiene reemplazo, sus usuarios y ventas pasan al rol nuevo.
-    Si no lo tiene (Almacenero), solo se retira de los usuarios; quien se quede
-    sin roles deberá recibir uno nuevo desde la gestión de usuarios.
-    """
-    for codigo_obsoleto, codigo_reemplazo in ROLES_OBSOLETOS.items():
-        viejo = Rol.query.filter_by(codigo=codigo_obsoleto).first()
-        if not viejo:
-            continue
-        nuevo = Rol.query.filter_by(codigo=codigo_reemplazo).first() if codigo_reemplazo else None
-        if not nuevo and Venta.query.filter_by(rol_id=viejo.id).first():
-            # Sin reemplazo y con ventas históricas: se conserva para no romper el historial.
-            continue
-        for usuario in list(viejo.usuarios):
-            if nuevo and nuevo not in usuario.roles:
-                usuario.roles.append(nuevo)
-            usuario.roles.remove(viejo)
-        if nuevo:
-            Venta.query.filter_by(rol_id=viejo.id).update({"rol_id": nuevo.id})
-        viejo.permisos = []
-        db.session.flush()
-        db.session.delete(viejo)
     db.session.commit()
 
 
@@ -1342,57 +1336,73 @@ def _crear_usuario(dni, nombres, ap_paterno, ap_materno, password, roles, email=
     return usuario
 
 
-def _seed_usuarios():
+def _seed_admin_inicial():
+    """BD sin administradores: crea uno con ADMIN_INICIAL_EMAIL / ADMIN_INICIAL_PASSWORD.
+
+    Debe cambiar la contraseña en su primer ingreso. Si ya hay un administrador no hace nada.
+    """
     cfg = current_app.config
-    rol = {r.codigo: r for r in Rol.query.all()}
-
-    # BD nueva sin administradores: se crea uno con ADMIN_INICIAL_EMAIL / ADMIN_INICIAL_PASSWORD
-    # y debe cambiar la contraseña en su primer ingreso.
     hay_admin = Usuario.query.filter(Usuario.roles.any(Rol.codigo == "administrador")).first()
-    if not hay_admin:
-        if cfg.get("ADMIN_INICIAL_EMAIL") and cfg.get("ADMIN_INICIAL_PASSWORD"):
-            _crear_usuario(
-                "00000001",
-                "Administrador",
-                "Sistema",
-                "Coolbox",
-                cfg["ADMIN_INICIAL_PASSWORD"],
-                [rol.get("administrador")],
-                email=cfg["ADMIN_INICIAL_EMAIL"].lower(),
-                temporal=True,
-            )
-        else:
-            current_app.logger.warning(
-                "No hay administradores: configure ADMIN_INICIAL_EMAIL y ADMIN_INICIAL_PASSWORD."
-            )
+    if hay_admin:
+        return
+    if cfg.get("ADMIN_INICIAL_EMAIL") and cfg.get("ADMIN_INICIAL_PASSWORD"):
+        _crear_usuario(
+            "00000001",
+            "Administrador",
+            "Sistema",
+            "Coolbox",
+            cfg["ADMIN_INICIAL_PASSWORD"],
+            [Rol.query.filter_by(codigo="administrador").first()],
+            email=cfg["ADMIN_INICIAL_EMAIL"].lower(),
+            temporal=True,
+        )
+        db.session.commit()
+    else:
+        current_app.logger.warning("No hay administradores: configure ADMIN_INICIAL_EMAIL y ADMIN_INICIAL_PASSWORD.")
 
-    # Usuarios de demostración (opcional): cajero y supervisora con dos roles.
-    if cfg.get("SEED_USUARIOS_DEMO"):
-        if not cfg.get("DEMO_PASSWORD"):
-            current_app.logger.warning("SEED_USUARIOS_DEMO activo sin DEMO_PASSWORD: no se crean usuarios demo.")
-        else:
-            _crear_usuario("70123456", "Juan Daniel", "Perez", "Lozano", cfg["DEMO_PASSWORD"], [rol.get("vendedor")])
-            supervisora = _crear_usuario(
-                "70987654",
-                "Maria Elena",
-                "Torres",
-                "Rojas",
-                cfg["DEMO_PASSWORD"],
-                [rol.get("supervisor"), rol.get("vendedor")],
-            )
-            if supervisora and re.fullmatch(r"\d{6}", cfg.get("DEMO_PIN") or ""):
-                supervisora.set_pin(cfg["DEMO_PIN"])
+
+def _seed_usuarios_demo():
+    """Usuarios de demostración (solo con SEED_USUARIOS_DEMO=1): cajero y supervisora con dos roles."""
+    cfg = current_app.config
+    if not cfg.get("SEED_USUARIOS_DEMO"):
+        return
+    if not cfg.get("DEMO_PASSWORD"):
+        current_app.logger.warning("SEED_USUARIOS_DEMO activo sin DEMO_PASSWORD: no se crean usuarios demo.")
+        return
+    rol = {r.codigo: r for r in Rol.query.all()}
+    _crear_usuario("70123456", "Juan Daniel", "Perez", "Lozano", cfg["DEMO_PASSWORD"], [rol.get("vendedor")])
+    supervisora = _crear_usuario(
+        "70987654",
+        "Maria Elena",
+        "Torres",
+        "Rojas",
+        cfg["DEMO_PASSWORD"],
+        [rol.get("supervisor"), rol.get("vendedor")],
+    )
+    if supervisora and re.fullmatch(r"\d{6}", cfg.get("DEMO_PIN") or ""):
+        supervisora.set_pin(cfg["DEMO_PIN"])
     db.session.commit()
 
 
-def seed_catalogo_maestro():
-    """Punto de entrada llamado al iniciar la app."""
+def seed_catalogo_maestro(catalogo=None):
+    """Punto de entrada llamado al iniciar la app.
+
+    catalogo=None -> lo decide la variable de entorno SEED_CATALOGO (por defecto apagada).
+    catalogo=True -> fuerza la carga del catálogo demo (lo usa `python -m scripts.seed_catalogo`).
+    """
+    # Mínimo de arranque: siempre se ejecuta.
     _seed_permisos()
     _seed_roles()
-    _retirar_roles_obsoletos()
+    _seed_admin_inicial()
+
+    # Catálogo, tienda online y usuarios demo: solo si se pide.
+    if catalogo is None:
+        catalogo = bool(current_app.config.get("SEED_CATALOGO"))
+    if not catalogo:
+        return
     _seed_familias_marcas()
     _seed_productos()
-    _seed_usuarios()
+    _seed_usuarios_demo()
     seed_tienda()
 
 
@@ -1402,5 +1412,6 @@ if __name__ == "__main__":
     app = create_app()
     with app.app_context():
         db.create_all()
-        seed_catalogo_maestro()
+        # Orden explícita: carga el catálogo aunque SEED_CATALOGO esté apagado.
+        seed_catalogo_maestro(catalogo=True)
         print("Catálogo maestro y datos demo cargados correctamente.")

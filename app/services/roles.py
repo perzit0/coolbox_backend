@@ -1,10 +1,15 @@
-"""Catálogo maestro de roles y permisos.
+"""Catálogo maestro de roles y permisos (fuente de verdad del sistema).
 
 Un usuario elige uno de sus roles al iniciar sesión (ver blueprint auth).
 Ese rol determina qué acciones puede ejecutar en la interfaz.
+
+En cada arranque, scripts/seed_catalogo.py sincroniza la base con estas listas:
+crea o actualiza los permisos y roles, y borra de la tabla `permiso` los códigos
+que ya no figuran aquí (antes quita sus filas de `rol_permiso`).
 """
 
-# Permisos atómicos referenciados en el frontend por su código.
+# Permisos atómicos: el backend los exige con require_permiso("codigo") y el
+# frontend los usa para mostrar u ocultar menús y botones.
 PERMISOS = [
     ("usuarios.ver", "Ver el listado de usuarios"),
     ("usuarios.crear", "Registrar nuevos usuarios"),
@@ -15,7 +20,6 @@ PERMISOS = [
     ("productos.crear", "Registrar nuevos productos"),
     ("productos.editar", "Editar productos existentes"),
     ("stock.actualizar", "Registrar entradas, salidas y ajustes de stock"),
-    ("kardex.ver", "Consultar el kardex (historial de movimientos de stock)"),
     ("ventas.crear", "Registrar una nueva venta en tienda"),
     ("ventas.ver", "Consultar el historial de ventas"),
     ("ventas.anular", "Anular una venta ya emitida"),
@@ -48,15 +52,8 @@ PERMISOS = [
     ),
 ]
 
-# Roles que existieron en versiones anteriores y deben retirarse de la BD.
-ROLES_OBSOLETOS = {
-    # codigo_obsoleto: codigo_de_reemplazo (para reasignar usuarios y ventas)
-    "cajero": "vendedor",
-    # El módulo se concentra en ventas y caja: las tareas de almacén
-    # (entradas, salidas, ajustes y kardex) pasan al Administrador.
-    "almacenero": None,
-}
-
+# Roles del sistema. Las tareas de almacén (entradas, salidas y ajustes de stock,
+# permiso "stock.actualizar") las realiza el Administrador.
 ROLES = [
     {
         "codigo": "administrador",
@@ -73,7 +70,6 @@ ROLES = [
             "productos.crear",
             "productos.editar",
             "stock.actualizar",
-            "kardex.ver",
             "ventas.crear",
             "ventas.ver",
             "ventas.anular",
@@ -110,7 +106,6 @@ ROLES = [
         "es_admin": False,
         "permisos": [
             "productos.ver",
-            "kardex.ver",
             "ventas.ver",
             "ventas.anular",
             "reportes.ver",

@@ -1,4 +1,4 @@
-"""Catálogo: familias, subfamilias, marcas, productos (con SKU) y kardex."""
+"""Catálogo: familias, subfamilias, marcas, productos (con SKU) y movimientos de almacén (stock)."""
 
 import base64
 import binascii
@@ -10,7 +10,7 @@ from flask_jwt_extended import jwt_required
 from ..errors import ApiError
 from ..services.seguridad import patron_like
 from ..extensions import db
-from ..models import Familia, Marca, MovimientoStock, Producto, Subfamilia
+from ..models import Familia, Marca, Producto, Subfamilia
 from ..services.catalogo import siguiente_sku
 from ..services.inventario import mover_stock
 from .auth import _usuario_actual, _usuario_actual_o_404, require_permiso
@@ -222,7 +222,8 @@ def crear_producto():
 @jwt_required()
 def editar_producto(producto_id):
     """Edita datos comerciales. El SKU, la subfamilia y la marca no cambian
-    (el SKU es inmutable) y el stock solo se modifica desde el kardex."""
+    (el SKU es inmutable) y el stock solo se modifica desde Almacén
+    (POST /productos/<id>/stock), que deja la traza en movimiento_stock."""
     require_permiso("productos.editar")
     producto = db.get_or_404(Producto, producto_id)
     data = request.get_json(silent=True) or {}
@@ -253,7 +254,9 @@ def editar_producto(producto_id):
     return jsonify(producto=producto.to_dict())
 
 
-# ---------------------------------------------------------------- stock / kardex
+# ---------------------------------------------------------------- stock (pantalla Almacén)
+# Cada cambio de stock pasa por mover_stock(), que guarda una fila en `movimiento_stock`
+# (traza interna de auditoría: cantidad, saldo anterior y nuevo, motivo y usuario).
 
 
 @bp.post("/productos/<int:producto_id>/stock")
@@ -303,30 +306,3 @@ def actualizar_stock(producto_id):
         )
     db.session.commit()
     return jsonify(producto=producto.to_dict())
-
-
-@bp.get("/productos/<int:producto_id>/movimientos")
-@jwt_required()
-def movimientos_producto(producto_id):
-    require_permiso("kardex.ver")
-    producto = db.get_or_404(Producto, producto_id)
-    movimientos = (
-        MovimientoStock.query.filter_by(producto_id=producto.id)
-        .order_by(MovimientoStock.fecha.desc(), MovimientoStock.id.desc())
-        .limit(300)
-        .all()
-    )
-    return jsonify(producto=producto.to_dict(), movimientos=[m.to_dict() for m in movimientos])
-
-
-@bp.get("/movimientos")
-@jwt_required()
-def movimientos_recientes():
-    require_permiso("kardex.ver")
-    tipo = request.args.get("tipo")
-    limite = min(request.args.get("limit", 100, type=int), 500)
-    query = MovimientoStock.query
-    if tipo in MovimientoStock.TIPOS:
-        query = query.filter(MovimientoStock.tipo == tipo)
-    movimientos = query.order_by(MovimientoStock.fecha.desc(), MovimientoStock.id.desc()).limit(limite).all()
-    return jsonify(movimientos=[m.to_dict() for m in movimientos])

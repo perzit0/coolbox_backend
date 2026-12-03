@@ -11,9 +11,9 @@ despliega en Render y sirve al frontend en Vercel.
 3. Copia `.env.example` a `.env` y configura `DATABASE_URL`, `SECRET_KEY`, `JWT_SECRET_KEY` y `FRONTEND_ORIGIN`.
 4. Inicia la API: `flask --app wsgi:app run --debug`.
 
-Al arrancar por primera vez el backend crea las tablas y carga el catálogo
-maestro (permisos, roles, familias/subfamilias/marcas y 39 productos reales de
-coolbox.pe con su imagen oficial y SKU).
+Al arrancar, el backend crea las tablas que falten y ejecuta el seed mínimo (permisos, roles y
+administrador inicial). Para una base local con productos de ejemplo ponga `SEED_CATALOGO=1` en el
+`.env` (familias/subfamilias/marcas y 145 productos reales de coolbox.pe con su imagen oficial y SKU).
 Endpoints de salud: `GET /health` y `GET /health/db` (prueba la conexión a la BD).
 
 ### Usuarios iniciales
@@ -22,9 +22,24 @@ Ninguna contraseña ni PIN está escrito en el código ni en este repositorio.
 
 - Si la BD no tiene administradores, se crea uno con `ADMIN_INICIAL_EMAIL` y
   `ADMIN_INICIAL_PASSWORD`; en su primer ingreso debe cambiar la contraseña.
-- Con `SEED_USUARIOS_DEMO=1` se crean además un cajero (`jperezl@...`) y una
+- Con `SEED_CATALOGO=1` y `SEED_USUARIOS_DEMO=1` se crean además un cajero (`jperezl@...`) y una
   supervisora con dos roles (`mtorresr@...`), con la clave `DEMO_PASSWORD` y el
   PIN `DEMO_PIN`. Cada usuario cambia su clave y su PIN en *Mi cuenta*.
+
+### Seed de arranque (`SEED_CATALOGO`)
+
+En **cada arranque** solo se ejecuta lo mínimo (`scripts/seed_catalogo.py`):
+
+1. **Permisos**: se sincronizan con `app/services/roles.py`; los que ya no están en el catálogo se
+   borran de la tabla `permiso` (antes se quitan de `rol_permiso`).
+2. **Roles**: se crean o actualizan con sus permisos exactos.
+3. **Administrador inicial** (si la BD no tiene ninguno).
+
+Con `SEED_CATALOGO=1` (por defecto `0`) se carga además el catálogo demo: familias, subfamilias,
+marcas, productos, datos de la tienda online (sedes de recojo y promociones demo) y, si también
+`SEED_USUARIOS_DEMO=1`, los usuarios demo. Úselo solo para una base nueva o para pruebas; en
+Render + Supabase déjelo en `0`. A mano: `python -m scripts.seed_catalogo` carga todo aunque la
+variable esté apagada.
 
 ## Variables de entorno
 
@@ -68,13 +83,13 @@ defecto, está en `.env.example`. Las principales:
 - **Correo automático**: `Juan Daniel Pérez Lozano → jperezl@coolbox.com.pe`. Si ya existe, se agrega un contador (`jperezl1`, `jperezl2`, ...). Ver `app/services/email_generator.py`.
 - **Login único**: `POST /api/auth/login` para todo el personal. Con un solo rol, el rol queda activo al ingresar; con varios roles (el Administrador incluido) se elige en `POST /api/auth/seleccionar-rol`.
 - **Selección de rol**: al iniciar sesión, el usuario elige uno de sus roles (`POST /api/auth/seleccionar-rol`). El rol activo viaja en el JWT y controla qué endpoints puede usar.
-- **Roles predefinidos**: Administrador, **Cajero** y **Supervisor de Caja**. Un usuario puede tener varios roles asignados. Los códigos internos siguen siendo `vendedor` y `supervisor` para no romper usuarios ni ventas existentes; solo cambió el nombre visible. Almacenero se retiró (entradas, salidas y kardex quedan en el Administrador).
+- **Roles predefinidos**: Administrador, **Cajero** y **Supervisor de Caja**. Un usuario puede tener varios roles asignados. Los códigos internos siguen siendo `vendedor` y `supervisor` para no romper usuarios ni ventas existentes; solo cambió el nombre visible. Las tareas de almacén (entradas, salidas y ajustes de stock) las realiza el Administrador.
 - **Autorización con PIN en la caja** (`app/services/autorizacion.py`): el cajero no sale de su sesión. El supervisor elige su nombre, escribe su PIN (exactamente 6 dígitos, guardado con hash) y elige un motivo. La API entrega un token de **un solo uso, válido `PIN_TOKEN_SEGUNDOS`**, solo para esa acción (y esa venta). `PIN_MAX_INTENTOS` PIN errados bloquean el PIN de ese supervisor `PIN_MINUTOS_BLOQUEO` minutos. Nadie puede autorizarse a sí mismo. Todo intento queda en la bitácora `autorizacion`.
 - **Acciones que piden PIN**: retirar o restar un producto ya registrado en el carrito, cancelar la venta en curso, anular una venta cobrada (desde la caja del cajero), retiro parcial de efectivo, reimpresión de un comprobante y cierre de caja con diferencia.
 - **Anulación de ventas**: el Supervisor de Caja y el Administrador anulan directamente (`ventas.anular`); el Cajero anula ventas de **su** caja abierta con el PIN de un supervisor.
 - **Devoluciones (después de la compra)**: en caja y con PIN de supervisor, sobre ventas con boleta o factura aceptada por SUNAT, dentro de `DEVOLUCION_DIAS_MAX` días. Total o por producto, en una o varias devoluciones; el importe es proporcional a lo cobrado (con promociones). Reembolso por un medio usado en la compra (efectivo de la gaveta o extorno con N° de operación). Cada producto vuelve al stock o no (falla → servicio técnico). Se emite una **nota de crédito** (motivo 06 devolución total, 07 por ítem) con serie `SUNAT_SERIE_NC_BOLETA` / `SUNAT_SERIE_NC_FACTURA`; PDF y XML se guardan en `comprobantes/notas_credito/AAAA-MM/DD/`. Una venta con devoluciones ya no se puede anular.
 - **Precios**: los fija la empresa (precio de lista y promociones vigentes). En caja no hay descuentos manuales.
-- **Medios de pago**: efectivo (recibido y vuelto), tarjeta en el POS de la tienda (`POS_PROVEEDOR`; débito o crédito; N° de operación del voucher), Yape y Plin. El POS es **simulado**: la caja muestra "inserte su tarjeta / escanee el QR" y el cajero confirma o cancela el pago; el N° de operación lo genera ese POS de prueba. **Pago mixto** de hasta 3 medios; la suma debe ser exacta. Un N° de operación no puede usarse dos veces (evita capturas de Yape reutilizadas). Nunca se guarda el número de tarjeta.
+- **Medios de pago**: efectivo (recibido y vuelto), tarjeta en el POS de la tienda (`POS_PROVEEDOR`; débito o crédito; N° de operación del voucher), Yape y Plin. El POS es **simulado**: la caja muestra "inserte su tarjeta / escanee el QR" y el cajero confirma o cancela el pago; el N° de operación lo genera ese POS de prueba. **Un solo medio de pago por venta**: el API recibe `pagos` con exactamente un elemento (0 o 2+ → 400 `pago_unico`) y su monto es el total que calcula el servidor (si difiere → 409 `monto_distinto`); se guarda una fila en `venta_pago`. Un N° de operación no puede usarse dos veces (evita capturas de Yape reutilizadas). Nunca se guarda el número de tarjeta.
 - **Cliente**: documento (DNI, CE o RUC) obligatorio en toda venta. Con DNI o RUC el nombre se completa solo consultando RENIEC/SUNAT (`CONSULTA_TOKEN`); con CE, o si la consulta no está disponible, se escribe a mano.
 - **Caja**: retiro parcial (sangría) con PIN cuando la gaveta supera el límite; **cuadre ciego** (el cajero cuenta antes de ver lo esperado); conciliación de tarjeta/QR/Yape/Plin contra el cierre del POS y los reportes de las apps; si hay diferencia se exige observación y PIN. Efectivo esperado = fondo + cobros en efectivo − devoluciones en efectivo − retiros.
 - **Imágenes de producto**: campo `imagen_url` (URL https o foto subida como data URL, máx. ~1 MB). La columna se agrega sola en BD existentes (`app/services/schema.py`).
@@ -149,11 +164,10 @@ inmutable. Endpoints: `GET /api/familias`, `GET/POST /api/marcas`,
 | Gamer | 70 | 01 Consolas · 02 Consolas portátiles · 03 Mandos y accesorios · 04 Sillas gamer |
 | Accesorios de Cómputo | 80 | 01 Mouse · 02 Teclados · 03 Monitores · 04 Headsets |
 
-**Kardex** (`movimiento_stock`): cada cambio de stock (stock inicial, entrada,
-salida, ajuste por conteo, venta y anulación) guarda cantidad, saldo anterior y
-nuevo, motivo y usuario. `POST /api/productos/<id>/stock` acepta
-`{tipo, cantidad, motivo}`; `GET /api/productos/<id>/movimientos` y
-`GET /api/movimientos`. Nuevo permiso `kardex.ver`.
+**Traza de stock** (`movimiento_stock`, auditoría interna): cada cambio de stock (stock inicial,
+entrada, salida, ajuste por conteo, venta, anulación, devolución y pedidos online) guarda cantidad,
+saldo anterior y nuevo, motivo y usuario (lo escribe `mover_stock()`). La pantalla Almacén usa
+`POST /api/productos/<id>/stock` con `{tipo, cantidad, motivo}` (permiso `stock.actualizar`).
 
 **Seguridad de cuentas**: contraseña temporal obligatoria de cambiar en el
 primer ingreso y tras un restablecimiento (`POST /api/auth/cambiar-password`),
@@ -176,7 +190,7 @@ sobre la BD existente de Supabase (no hay que tocar nada a mano).
 
 ## Novedades v3.0 — Módulo de Ventas y Caja
 
-El sistema se concentra en la venta en tienda y el control de caja. Roles: **Administrador**, **Vendedor** (vende y cobra en su caja) y **Supervisor de Ventas** (controla cajas y anula ventas). Se retiró el rol Almacenero.
+El sistema se concentra en la venta en tienda y el control de caja. Roles: **Administrador**, **Vendedor** (vende y cobra en su caja) y **Supervisor de Ventas** (controla cajas y anula ventas).
 
 **Reglas de caja**
 - El vendedor abre su caja con un fondo inicial en efectivo (S/ 0.00 a S/ 5,000.00). Solo puede tener una caja abierta.

@@ -295,11 +295,6 @@ def _cuerpo_nota_devolucion_pedido(devolucion):
     return cuerpo
 
 
-def archivo_local(ruta):
-    """Archivo local de un comprobante (si falta en la carpeta, se baja de la nube)."""
-    return archivos.obtener(ruta)
-
-
 def _mensaje_error(resp):
     """Texto legible del error que devuelve la API."""
     try:

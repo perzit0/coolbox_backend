@@ -59,7 +59,7 @@ def resumen_caja(caja):
     Efectivo esperado = fondo inicial + cobros en efectivo (netos de vuelto)
                         - devoluciones pagadas en efectivo - retiros.
     Las ventas anuladas no suman (su dinero se devolvió al cliente).
-    Con pago mixto, cada parte suma en su propio método.
+    Cada venta suma en el único medio con el que se cobró (su fila de venta_pago).
     Las devoluciones restan en el método con el que se reembolsó (en la caja donde se
     atendió, que puede ser otra que la de la venta): así el total de tarjeta, QR, Yape o
     Plin cuadra con el cierre del POS o de la app, que ya muestra el extorno.

@@ -104,11 +104,16 @@ class Config:
     PIN_MAX_INTENTOS = _entero("PIN_MAX_INTENTOS", 3)
     PIN_MINUTOS_BLOQUEO = _entero("PIN_MINUTOS_BLOQUEO", 5)
 
-    # ------------------------------------------------------------ usuarios iniciales
+    # ------------------------------------------------------------ datos iniciales (seed)
     # BD nueva: se crea un administrador con estos datos (debe cambiar la clave al entrar).
+    # Esto, más los permisos y roles, es lo único que corre siempre al arrancar.
     ADMIN_INICIAL_EMAIL = _texto("ADMIN_INICIAL_EMAIL")
     ADMIN_INICIAL_PASSWORD = _texto("ADMIN_INICIAL_PASSWORD")
-    # Usuarios de demostración (cajero y supervisora) solo si se pide y con clave/PIN del entorno.
+    # SEED_CATALOGO=1: al arrancar carga además familias, marcas, productos, datos de la
+    # tienda online (sedes y promociones demo) y los usuarios demo. Por defecto apagado.
+    SEED_CATALOGO = _bool("SEED_CATALOGO")
+    # Usuarios de demostración (cajero y supervisora): requieren SEED_CATALOGO=1, este
+    # interruptor y la clave/PIN del entorno.
     SEED_USUARIOS_DEMO = _bool("SEED_USUARIOS_DEMO")
     DEMO_PASSWORD = _texto("DEMO_PASSWORD")
     DEMO_PIN = _texto("DEMO_PIN")
