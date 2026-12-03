@@ -1,4 +1,4 @@
-"""Catálogo maestro de familias, subfamilias y marcas + generador de SKU.
+"""Generador y lector del SKU de 8 dígitos (familia + subfamilia + marca + correlativo).
 
 ESTRUCTURA DEL SKU (8 dígitos)
 ==============================
@@ -29,161 +29,16 @@ Reglas:
 
 import re
 
-FAMILIAS = [
-    # codigo, nombre, descripcion, subfamilias [(codigo, nombre)]
-    (
-        "10",
-        "Laptops",
-        "Computadoras portátiles para hogar, oficina y gaming",
-        [
-            ("01", "Uso personal y oficina"),
-            ("02", "Laptops gamer"),
-            ("03", "Ultradelgadas y premium"),
-        ],
-    ),
-    # Familia intermedia (por eso las familias avanzan de 10 en 10)
-    (
-        "15",
-        "Impresoras y Conectividad",
-        "Impresoras, antenas satelitales y redes Wi-Fi",
-        [
-            ("01", "Impresoras de tinta continua"),
-            ("02", "Impresoras láser"),
-            ("03", "Internet satelital y Wi-Fi"),
-        ],
-    ),
-    (
-        "20",
-        "Celulares",
-        "Smartphones de todas las gamas",
-        [
-            ("01", "Gama de entrada"),
-            ("02", "Gama media"),
-            ("03", "Gama alta"),
-        ],
-    ),
-    (
-        "30",
-        "Tablets",
-        "Tablets, tablets para niños y tabletas gráficas",
-        [
-            ("01", "Tablets"),
-            ("02", "Tablets para niños"),
-            ("03", "Tabletas gráficas"),
-        ],
-    ),
-    (
-        "40",
-        "Televisores",
-        "Smart TVs por tecnología de panel",
-        [
-            ("01", "LED HD / Full HD"),
-            ("02", "LED 4K UHD"),
-            ("03", "QLED / NanoCell / QNED"),
-            ("04", "Mini LED / OLED"),
-        ],
-    ),
-    (
-        "50",
-        "Audio",
-        "Audífonos, parlantes y barras de sonido",
-        [
-            ("01", "Audífonos on ear"),
-            ("02", "Audífonos true wireless"),
-            ("03", "Parlantes portátiles"),
-            ("04", "Barras de sonido"),
-        ],
-    ),
-    (
-        "60",
-        "Smartwatch y Wearables",
-        "Relojes inteligentes y bandas",
-        [
-            ("01", "Smartwatch"),
-            ("02", "Smartband"),
-        ],
-    ),
-    (
-        "70",
-        "Gamer",
-        "Consolas, consolas portátiles y accesorios gamer",
-        [
-            ("01", "Consolas"),
-            ("02", "Consolas portátiles"),
-            ("03", "Mandos y accesorios"),
-            ("04", "Sillas gamer"),
-        ],
-    ),
-    (
-        "80",
-        "Accesorios de Cómputo",
-        "Periféricos y monitores",
-        [
-            ("01", "Mouse"),
-            ("02", "Teclados"),
-            ("03", "Monitores"),
-            ("04", "Headsets"),
-            ("05", "Cargadores y baterías externas"),
-        ],
-    ),
-    (
-        "90",
-        "Hogar y Smart Home",
-        "Parlantes inteligentes, seguridad y climatización",
-        [
-            ("01", "Smart Home"),
-            ("02", "Cámaras de seguridad"),
-            ("03", "Climatización"),
-        ],
-    ),
-]
+# Las familias, subfamilias y marcas NO se escriben aquí: viven en las tablas
+# familia, subfamilia y marca de la base de datos (Supabase). Este módulo solo
+# sabe armar y leer el SKU a partir de los códigos de esas filas.
 
-MARCAS = [
-    ("01", "Apple"),
-    ("02", "Samsung"),
-    ("03", "Xiaomi"),
-    ("04", "HP"),
-    ("05", "Lenovo"),
-    ("06", "Asus"),
-    ("07", "LG"),
-    ("08", "TCL"),
-    ("09", "JBL"),
-    ("10", "Sony"),
-    ("11", "Logitech"),
-    ("12", "Motorola"),
-    ("13", "Honor"),
-    ("14", "Huawei"),
-    ("15", "Roadtrip"),
-    ("16", "Teros"),
-    ("17", "Coolbox Teraware"),
-    ("18", "Microsoft"),
-    ("19", "Nintendo"),
-    ("20", "Dell"),
-    ("21", "Epson"),
-    ("22", "Brother"),
-    ("23", "Starlink"),
-    ("24", "Amazon"),
-    ("25", "Tapo"),
-    ("26", "Midea"),
-    ("27", "Baseus"),
-    ("28", "TP-Link"),
-]
-
-# Nombres de categorías de versiones anteriores -> código de familia nuevo
-FAMILIAS_ANTERIORES = {
-    "Laptops": "10",
-    "Celulares": "20",
-    "Televisores": "40",
-    "Audio": "50",
-    "Gaming": "70",
-    "Accesorios": "80",
-}
-
+# Un SKU válido son exactamente 8 dígitos.
 SKU_REGEX = re.compile(r"^\d{8}$")
 
 
 def descomponer_sku(sku: str) -> dict | None:
-    """Devuelve las 4 partes del SKU (o None si no es válido)."""
+    """Devuelve las 4 partes del SKU (o None si no es válido). Lo usa Producto.to_dict()."""
     if not sku or not SKU_REGEX.match(sku):
         return None
     return {
@@ -195,6 +50,7 @@ def descomponer_sku(sku: str) -> dict | None:
 
 
 def prefijo_sku(familia, subfamilia, marca) -> str:
+    """Primeros 6 dígitos: código de familia + subfamilia + marca (filas de la base)."""
     return f"{familia.codigo}{subfamilia.codigo}{marca.codigo}"
 
 

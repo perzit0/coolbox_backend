@@ -105,18 +105,10 @@ class Config:
     PIN_MINUTOS_BLOQUEO = _entero("PIN_MINUTOS_BLOQUEO", 5)
 
     # ------------------------------------------------------------ datos iniciales (seed)
-    # BD nueva: se crea un administrador con estos datos (debe cambiar la clave al entrar).
-    # Esto, más los permisos y roles, es lo único que corre siempre al arrancar.
+    # BD sin administradores: se crea uno con estos datos (debe cambiar la clave al entrar).
+    # Junto con permisos y roles es lo único que el seed crea al arrancar.
     ADMIN_INICIAL_EMAIL = _texto("ADMIN_INICIAL_EMAIL")
     ADMIN_INICIAL_PASSWORD = _texto("ADMIN_INICIAL_PASSWORD")
-    # SEED_CATALOGO=1: al arrancar carga además familias, marcas, productos, datos de la
-    # tienda online (sedes y promociones demo) y los usuarios demo. Por defecto apagado.
-    SEED_CATALOGO = _bool("SEED_CATALOGO")
-    # Usuarios de demostración (cajero y supervisora): requieren SEED_CATALOGO=1, este
-    # interruptor y la clave/PIN del entorno.
-    SEED_USUARIOS_DEMO = _bool("SEED_USUARIOS_DEMO")
-    DEMO_PASSWORD = _texto("DEMO_PASSWORD")
-    DEMO_PIN = _texto("DEMO_PIN")
 
     # ------------------------------------------------------------ negocio
     EMAIL_DOMAIN = _texto("EMAIL_DOMAIN", "coolbox.com.pe")

@@ -11,9 +11,9 @@ despliega en Render y sirve al frontend en Vercel.
 3. Copia `.env.example` a `.env` y configura `DATABASE_URL`, `SECRET_KEY`, `JWT_SECRET_KEY` y `FRONTEND_ORIGIN`.
 4. Inicia la API: `flask --app wsgi:app run --debug`.
 
-Al arrancar, el backend crea las tablas que falten y ejecuta el seed mínimo (permisos, roles y
-administrador inicial). Para una base local con productos de ejemplo ponga `SEED_CATALOGO=1` en el
-`.env` (familias/subfamilias/marcas y 145 productos reales de coolbox.pe con su imagen oficial y SKU).
+Al arrancar, el backend crea las tablas que falten y ejecuta el seed (permisos, roles y
+administrador inicial). El catálogo (familias, subfamilias, marcas, productos, sedes de recojo y
+promociones) **no está en el código**: vive en la base de datos de Supabase.
 Endpoints de salud: `GET /health` y `GET /health/db` (prueba la conexión a la BD).
 
 ### Usuarios iniciales
@@ -22,24 +22,21 @@ Ninguna contraseña ni PIN está escrito en el código ni en este repositorio.
 
 - Si la BD no tiene administradores, se crea uno con `ADMIN_INICIAL_EMAIL` y
   `ADMIN_INICIAL_PASSWORD`; en su primer ingreso debe cambiar la contraseña.
-- Con `SEED_CATALOGO=1` y `SEED_USUARIOS_DEMO=1` se crean además un cajero (`jperezl@...`) y una
-  supervisora con dos roles (`mtorresr@...`), con la clave `DEMO_PASSWORD` y el
-  PIN `DEMO_PIN`. Cada usuario cambia su clave y su PIN en *Mi cuenta*.
+- El resto del personal se registra desde *Usuarios*. Cada usuario cambia su clave y su PIN
+  en *Mi cuenta*.
 
-### Seed de arranque (`SEED_CATALOGO`)
+### Seed de arranque
 
-En **cada arranque** solo se ejecuta lo mínimo (`scripts/seed_catalogo.py`):
+En cada arranque `scripts/seed_catalogo.py` ejecuta solo esto (idempotente):
 
 1. **Permisos**: se sincronizan con `app/services/roles.py`; los que ya no están en el catálogo se
    borran de la tabla `permiso` (antes se quitan de `rol_permiso`).
 2. **Roles**: se crean o actualizan con sus permisos exactos.
 3. **Administrador inicial** (si la BD no tiene ninguno).
 
-Con `SEED_CATALOGO=1` (por defecto `0`) se carga además el catálogo demo: familias, subfamilias,
-marcas, productos, datos de la tienda online (sedes de recojo y promociones demo) y, si también
-`SEED_USUARIOS_DEMO=1`, los usuarios demo. Úselo solo para una base nueva o para pruebas; en
-Render + Supabase déjelo en `0`. A mano: `python -m scripts.seed_catalogo` carga todo aunque la
-variable esté apagada.
+Una base **nueva** queda sin catálogo: las familias, subfamilias y marcas (necesarias para generar
+el SKU) y las sedes de recojo de la tienda online deben cargarse en la base (por ejemplo copiándolas
+desde Supabase). Los productos y promociones se registran desde el sistema.
 
 ## Variables de entorno
 
